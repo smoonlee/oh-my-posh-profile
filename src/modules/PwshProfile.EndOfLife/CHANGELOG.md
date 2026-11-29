@@ -2,6 +2,12 @@
 
 All notable changes to the independently released module are documented here.
 
+## [1.5.0] - 2026-11-29
+
+- Refresh the supported product catalog and tab completion from endoflife.date.
+- Added products: `varnish`.
+- Lifecycle dates continue to be fetched live when queried.
+
 ## [1.4.1] - 2026-11-11
 
 - Treat the listed EOL date as the final supported day, matching Azure Images.
