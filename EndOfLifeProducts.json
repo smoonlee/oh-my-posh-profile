@@ -1,6 +1,6 @@
 {
   "SourceUrl": "https://endoflife.date/api/all.json",
-  "ProductCount": 489,
+  "ProductCount": 490,
   "Products": [
     "adonisjs",
     "akeneo-pim",
@@ -456,6 +456,7 @@
     "unity",
     "unrealircd",
     "valkey",
+    "varnish",
     "vcenter",
     "veeam-backup-and-replication",
     "veeam-backup-for-microsoft-365",

@@ -598,6 +598,7 @@ function Get-EolInfo {
         'unity',
         'unrealircd',
         'valkey',
+        'varnish',
         'vcenter',
         'veeam-backup-and-replication',
         'veeam-backup-for-microsoft-365',
