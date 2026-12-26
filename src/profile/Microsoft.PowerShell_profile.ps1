@@ -3,7 +3,7 @@
     PowerShell profile configuration.
 #>
 
-$script:PwshProfileVersion = '4.0.2'
+$script:PwshProfileVersion = '4.0.3'
 $script:PwshProfileRepository = 'smoonlee/oh-my-posh-profile'
 $script:PwshProfileStorePath = Join-Path $env:APPDATA 'PwshProfile'
 $global:PwshProfileVersion = $script:PwshProfileVersion
@@ -40,7 +40,7 @@ function global:Compare-PwshProfileSemanticVersion {
 
     [pscustomobject]@{
       Core       = [version]$Matches.core
-      Prerelease = if ($Matches.prerelease) { @($Matches.prerelease -split '\.') } else { @() }
+      Prerelease = @(if ($Matches.prerelease) { $Matches.prerelease -split '\.' })
     }
   }
 
@@ -102,8 +102,19 @@ function global:Get-PwshProfile {
   $enableTlsCertificate = $false
   if (Test-Path -LiteralPath $configPath -PathType Leaf) {
     try {
-      $settings = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop |
-      ConvertFrom-Json -ErrorAction Stop
+      $json = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop
+      if ($json -notmatch '^\s*\{') { throw 'Expected a JSON object.' }
+      $settings = $json | ConvertFrom-Json -ErrorAction Stop
+      if ($settings.PSObject.Properties['schemaVersion'] -and
+        (($settings.schemaVersion -isnot [int] -and $settings.schemaVersion -isnot [long]) -or
+          $settings.schemaVersion -lt 1 -or $settings.schemaVersion -gt 4)) {
+        throw 'Unsupported settings schema version.'
+      }
+      foreach ($property in $settings.PSObject.Properties) {
+        if ($property.Name -like 'enable*' -and $property.Value -isnot [bool]) {
+          throw "Expected a JSON boolean for '$($property.Name)'."
+        }
+      }
       $enablePreReleaseUpdate = [bool]$settings.enablePreReleaseUpdate
       $enablePublicIP = [bool]$settings.enablePublicIP
       $enableNetworkCidr = [bool]$settings.enableNetworkCidr
@@ -114,7 +125,7 @@ function global:Get-PwshProfile {
       $enableDns = [bool]$settings.enableDns
       $enableTlsCertificate = [bool]$settings.enableTlsCertificate
     } catch {
-      Write-Warning "Ignoring invalid Pwsh Profile settings at '$configPath'."
+      Write-Warning "Ignoring invalid Pwsh Profile settings at '$configPath'. $($_.Exception.Message)"
     }
   }
 
@@ -242,7 +253,7 @@ function global:Get-PwshProfile {
       $latestModuleVersion = if ($latestIndependentModuleVersions.ContainsKey($module.Name)) {
         $latestIndependentModuleVersions[$module.Name]
       } else { $null }
-      $moduleUpdateAvailable = $bundleUpdateAvailable
+      $moduleUpdateAvailable = $false
       if ($moduleInstalled -and $moduleVersion -and $latestModuleVersion) {
         try {
           $moduleUpdateAvailable = (Compare-PwshProfileSemanticVersion `
@@ -283,6 +294,7 @@ function global:Get-PwshProfile {
   $result = [pscustomobject]@{
     PSTypeName                = 'PwshProfile.Status'
     LocalVersion              = $global:PwshProfileVersion
+    BundleUpdateAvailable     = $bundleUpdateAvailable
     StableVersion             = if ($stableVersion) {
       $stableVersion
     } elseif ($SettingsOnly) {
@@ -318,18 +330,7 @@ function global:Get-PwshProfile {
     ConfigPath                = $configPath
   }
 
-  if ($SettingsOnly) {
-    return $result
-  }
-
-  $result | Format-List | Out-Host
-  Write-Host 'Pwsh Profile Modules:'
-  $moduleStatuses | Sort-Object -Property Name | Format-Table -AutoSize -Property @(
-    @{ Label = 'Module'; Expression = { $_.Name -replace '^PwshProfile\.', '' } }
-    @{ Label = 'Version'; Expression = { $_.ModuleVersion } }
-    @{ Label = 'Description'; Expression = { $_.Description } }
-    @{ Label = 'Status'; Expression = { $_.Status } }
-  ) | Out-Host
+  $result
 }
 
 function global:Set-PwshProfile {
@@ -381,7 +382,7 @@ function global:Set-PwshProfile {
     return Get-PwshProfile
   }
 
-  $current = Get-PwshProfile -SettingsOnly
+  $current = Get-PwshProfile -SettingsOnly -WarningAction Stop
   $usePrerelease = [bool]$current.EnablePreReleaseUpdate
   $usePublicIP = [bool]$current.EnablePublicIP
   $useNetworkCidr = [bool]$current.EnableNetworkCidr
@@ -487,7 +488,7 @@ function global:Set-PwshProfile {
     if ($changedModuleEnabled) {
       $modulePath = Join-Path $env:APPDATA "PwshProfile\modules\$changedModuleName\$changedModuleName.psd1"
       if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
-        Write-Warning "The enabled $changedModuleName module was not found: $modulePath. Run Update-PwshProfile to restore tracked assets."
+        Write-Warning "The enabled $changedModuleName module was not found: $modulePath. Back up local edits, then run Invoke-PwshProfileSetup.ps1 -RunPhase Profile to reinstall the bundle."
       } else {
         try {
           Import-Module -Name $modulePath -Global -Force -ErrorAction Stop
@@ -617,7 +618,7 @@ function Import-PwshProfileModules {
 
     $modulePath = Join-Path $script:PwshProfileStorePath "modules\$($module.Name)\$($module.Name).psd1"
     if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
-      Write-Warning "The enabled $($module.Name) module was not found: $modulePath. Run Update-PwshProfile to restore tracked assets."
+      Write-Warning "The enabled $($module.Name) module was not found: $modulePath. Back up local edits, then run Invoke-PwshProfileSetup.ps1 -RunPhase Profile to reinstall the bundle."
       continue
     }
 
@@ -964,7 +965,7 @@ if (-not $terminalIconsDeferred) {
   try {
     Import-Module -Name Terminal-Icons -ErrorAction Stop
   } catch {
-    Write-Warning "Could not import 'Terminal-Icons'. Run the Profile setup phase to restore tracked modules."
+    Write-Warning "Could not import 'Terminal-Icons'. Run the Modules setup phase to restore tracked modules."
   }
 }
 
@@ -1097,8 +1098,13 @@ if (-not (Get-FormatData -TypeName 'PwshProfile.Status' -ErrorAction Ignore)) {
               <ListItem><PropertyName>StableVersion</PropertyName></ListItem>
               <ListItem><PropertyName>PreviewVersion</PropertyName></ListItem>
               <ListItem><PropertyName>UpdateChannel</PropertyName></ListItem>
+              <ListItem><PropertyName>BundleUpdateAvailable</PropertyName></ListItem>
               <ListItem><PropertyName>EnablePreReleaseUpdate</PropertyName></ListItem>
               <ListItem><PropertyName>ConfigPath</PropertyName></ListItem>
+              <ListItem>
+                <Label>Modules</Label>
+                <ScriptBlock>($_.OptionalModules | Sort-Object Name | Format-Table -AutoSize | Out-String).TrimEnd()</ScriptBlock>
+              </ListItem>
             </ListItems>
           </ListEntry>
         </ListEntries>
@@ -1111,9 +1117,9 @@ if (-not (Get-FormatData -TypeName 'PwshProfile.Status' -ErrorAction Ignore)) {
       </ViewSelectedBy>
       <TableControl>
         <TableHeaders>
-          <TableColumnHeader><Label>Module</Label><Width>22</Width></TableColumnHeader>
-          <TableColumnHeader><Label>Version</Label><Width>10</Width></TableColumnHeader>
-          <TableColumnHeader><Label>Description</Label><Width>42</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Module</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Version</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Description</Label></TableColumnHeader>
           <TableColumnHeader><Label>Status</Label></TableColumnHeader>
         </TableHeaders>
         <TableRowEntries>

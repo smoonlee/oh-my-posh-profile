@@ -2055,7 +2055,7 @@ function Compare-PwshProfileSemanticVersion {
 
     [pscustomobject]@{
       Core       = [version]$Matches.core
-      Prerelease = if ($Matches.prerelease) { @($Matches.prerelease -split '\.') } else { @() }
+      Prerelease = @(if ($Matches.prerelease) { $Matches.prerelease -split '\.' })
     }
   }
 

@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: ./scripts/Update-EndOfLifeProducts.ps1
 
-      - name: Prepare patch release and module changelog
+      - name: Prepare minor release and module changelog
         shell: pwsh
         run: |
           ./scripts/Update-EndOfLifeRelease.ps1 -PreviousCatalogPath (Join-Path $env:RUNNER_TEMP 'EndOfLifeProducts.previous.json')

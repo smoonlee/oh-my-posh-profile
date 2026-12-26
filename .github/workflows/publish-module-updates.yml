@@ -12,7 +12,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: publish-pwsh-profile-modules
+  group: publish-pwsh-profile-modules-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:

@@ -7,6 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [4.0.3] - 2026-12-26
+
+### Fixed
+
+- Compare single-component prerelease identifiers correctly in both the
+  installer and profile update checks.
+- Return structured status from `Get-PwshProfile` and `Set-PwshProfile -PassThru`
+  and distinguish bundle updates from independent module updates.
+- Reject invalid opt-in settings without overwriting the configuration.
+- Correct missing-module recovery guidance and document profile reinstallation.
+- Isolate module publication queues by pull request so rapid merges do not
+  displace pending releases.
+
 ## [4.0.2] - 2026-11-16
 
 ### Fixed

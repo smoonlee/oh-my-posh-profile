@@ -21,6 +21,12 @@ the Git tag at the merged commit and verifies it. An existing tag must resolve
 to that same commit; retries never move tags. This also handles a missing tag
 when retrying an unpublished draft.
 
+Publication runs are grouped by PR number, so separate merges do not displace
+one another in the pending queue. To retry a failed publication, open the
+original **Publish Pwsh Profile Module Updates** run in Actions and select
+**Re-run failed jobs**. This retains the merge commit and PR file list.
+Do not move an existing tag to resolve a mismatch.
+
 Direct pushes and changes without a `ModuleVersion` bump do not trigger a module
 release. Publication currently requires a PR from this repository merged into
 `main`; fork PRs are excluded by the workflow guard. Module versions use stable

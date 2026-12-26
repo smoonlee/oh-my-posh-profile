@@ -28,13 +28,11 @@ DNS, lifecycle data, public IP lookups, and TLS certificates.
 - Winget for the optional package-installation phase
 - Internet access during installation and update checks
 
-Administrator access is requested only when a system-wide Nerd Font or
-machine-scoped Winget package needs to be installed or updated.
+The installer requests elevation for system-wide Nerd Fonts and machine-scoped
+Winget packages. Creating the profile and module symbolic links also requires
+Windows Developer Mode or an elevated PowerShell session.
 
 ## Install
-
-> [!IMPORTANT]
-> Please execute as Adminsitrator, For NerdFont Installation.
 
 Download the setup script from the latest published release, then run it from
 PowerShell 7:
@@ -109,7 +107,7 @@ The Winget phase installs or upgrades this toolchain:
 ### PowerShell profile
 
 The profile provides Git-aware prompt rendering, Azure/AWS/Kubernetes context,
-command completion, history and PSReadLine configuration, profile management,
+Azure CLI completion, PSReadLine-based prompt resizing, profile management,
 and opt-in utility modules. Prompt width is recalculated before every render, so
 the Copilot usage segment switches between compact and detailed layouts as the
 terminal is resized.
@@ -124,6 +122,11 @@ bundle. Their version and hashes are recorded in
 # Show installed version, update channel, and optional-module status
 Get-PwshProfile
 
+# Inspect bundle and independent module updates separately
+$status = Get-PwshProfile
+$status.BundleUpdateAvailable
+$status.OptionalModules | Where-Object UpdateAvailable
+
 # Show installed and cached release versions
 Get-PwshProfileVersion
 
@@ -131,14 +134,19 @@ Get-PwshProfileVersion
 Update-PwshProfile
 
 # Select preview updates
-Set-PwshProfile -EnablePreReleaseUpdate
+Set-PwshProfile -EnablePreReleaseUpdate -PassThru
 
 # Return to stable updates
 Set-PwshProfile -EnableReleaseUpdate
 ```
 
-Stable updates are the default. A lightweight background check runs at most once
-per day and caches its result; it never blocks profile startup. Updates remain
+`Get-PwshProfile` returns one status object. `Set-PwshProfile -PassThru` returns
+the same status after a change. `ModulesAvailableForUpdate` lists only installed
+modules with a newer independent release, not every module in a newer bundle.
+Use `Get-PwshProfile -SettingsOnly` to skip the remote lookup.
+
+Stable updates are the default. A background check normally runs once per day;
+an unfinished check can retry after 15 minutes. Updates remain
 manual and refuse to overwrite locally modified or missing tracked files.
 
 For a one-off preview update without changing the saved channel:
@@ -152,6 +160,10 @@ Update-PwshProfile -Prerelease
 Optional modules are installed with the profile but disabled by default. Enable
 or disable one with `Set-PwshProfile`; changes apply immediately in the current
 session.
+
+If editing `%APPDATA%\PwshProfile\config\settings.json` by hand, use JSON
+booleans (`true` or `false`), not quoted strings. Invalid settings disable all
+opt-ins on startup. Correct the file before using `Set-PwshProfile` again.
 
 | Module | Enable command | Main commands |
 | --- | --- | --- |
@@ -481,6 +493,22 @@ file, the installer:
 Optional modules may also receive independent releases. Those updates use the
 same manifest verification, drift detection, staging, and rollback protections
 without changing the profile version or unrelated modules.
+
+### Recovering missing or modified files
+
+1. Back up your profile and `%APPDATA%\PwshProfile` outside the managed folders.
+   To keep the existing baseline, restore the affected files from a matching
+   backup and retry `Update-PwshProfile`.
+2. To deliberately reinstall instead, download the setup script as shown in
+   [Install](#install) and run `& $setup -RunPhase Profile`. Add `-Prerelease`
+   for the preview bundle. Review any replacement prompt before confirming.
+3. Open a new shell and run `Update-PwshProfile` to reapply independent module
+   updates, since reinstalling can replace newer modules with bundled versions.
+
+> [!WARNING]
+> `-Reset` is not a repair or a profile-only uninstall. It removes both user
+> PowerShell configuration folders, including unrelated user modules, profiles
+> and backups, as well as the managed store and installer state.
 
 ## Local development
 

@@ -85,8 +85,72 @@ foreach ($scenario in @('installed', 'absent', 'failed', 'localized', 'empty')) 
     Remove-Item -LiteralPath $reloadRoot -Recurse -Force -ErrorAction Ignore
   }
 }
+$setupAst = $ast
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'src/profile/Microsoft.PowerShell_profile.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
+foreach ($source in @($setupAst, $ast)) {
+  $comparison = $source.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+      $node.Name -in @('Compare-PwshProfileSemanticVersion', 'global:Compare-PwshProfileSemanticVersion')
+  }, $true)
+  & {
+    . ([scriptblock]::Create($comparison.Extent.Text))
+    foreach ($pair in @(@('rc2', 'rc1'), @('10', '2'), @('rc.10', 'rc.2'), @('rc.1', 'rc'))) {
+      if ((Compare-PwshProfileSemanticVersion "1.0.0-$($pair[0])" "1.0.0-$($pair[1])") -ne 1) {
+        throw "Incorrect prerelease ordering in $($source.Extent.File): $pair"
+      }
+    }
+    if ((Compare-PwshProfileSemanticVersion '1.0.0' '1.0.0-rc') -ne 1) { throw 'Stable must outrank preview.' }
+  }
+}
+'PASS: installer and profile compare complete prerelease identifiers.'
+& {
+  $originalAppData = $env:APPDATA
+  $statusRoot = Join-Path ([IO.Path]::GetTempPath()) ('profile-status-' + [guid]::NewGuid().ToString('N'))
+  try {
+    $env:APPDATA = $statusRoot
+    $global:PwshProfileVersion = '1.0.0'
+    foreach ($name in @('global:Get-PwshProfile', 'global:Set-PwshProfile')) {
+      $node = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+      . ([scriptblock]::Create($node.Extent.Text))
+    }
+    function global:Get-PwshProfileReleasePages {
+      foreach ($tag in @('v1.0.1', 'PwshProfile.Dns-v1.1.0', 'PwshProfile.PublicIP-v1.1.0')) {
+        [pscustomobject]@{ tag_name = $tag; draft = $false; prerelease = $false }
+      }
+    }
+    foreach ($module in @('Dns', 'NetworkCidr')) {
+      $dir = New-Item -ItemType Directory -Force -Path (Join-Path $statusRoot "PwshProfile\modules\PwshProfile.$module")
+      Set-Content -LiteralPath (Join-Path $dir.FullName "PwshProfile.$module.psd1") -Value "@{ModuleVersion='1.0.0'}"
+    }
+    $status = @(Get-PwshProfile)
+    if ($status.Count -ne 1 -or -not $status[0].BundleUpdateAvailable -or
+      ($status[0].ModulesAvailableForUpdate -join ',') -ne 'PwshProfile.Dns') {
+      throw 'Expected one status object, a bundle update and only the installed, outdated module.'
+    }
+    $saved = Set-PwshProfile -EnablePreReleaseUpdate -PassThru
+    if ($saved.UpdateChannel -ne 'prerelease') { throw 'PassThru must return the saved status.' }
+    foreach ($invalid in @('{"enablePreReleaseUpdate":true,"enableDns":"false"}', '{"schemaVersion":99,"enableDns":true}')) {
+      Set-Content -LiteralPath $saved.ConfigPath -Value $invalid
+      $settings = Get-PwshProfile -SettingsOnly -WarningVariable warnings -WarningAction SilentlyContinue
+      if (-not $warnings -or $settings.EnableDns -or $settings.EnablePreReleaseUpdate) {
+        throw 'Invalid settings must warn and leave all opt-ins disabled.'
+      }
+      $rejected = $false
+      try { Set-PwshProfile -EnableReleaseUpdate } catch { $rejected = $true }
+      if (-not $rejected -or (Get-Content -LiteralPath $saved.ConfigPath) -ne $invalid) {
+        throw 'A settings change must not overwrite an invalid configuration.'
+      }
+    }
+    'PASS: status pipeline, independent updates, PassThru and invalid settings protection.'
+  } finally {
+    $env:APPDATA = $originalAppData
+    Remove-Item -LiteralPath $statusRoot -Recurse -Force -ErrorAction Ignore
+    Remove-Item Function:global:Get-PwshProfile, Function:global:Set-PwshProfile -ErrorAction Ignore
+    Remove-Variable PwshProfileVersion -Scope Global -ErrorAction Ignore
+  }
+}
 $guard = $ast.Find({ param($n) $n -is [Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -match '^\{\s*Start-PwshProfileUpdateCheck' }, $true)
 function Start-PwshProfileUpdateCheck { throw 'Synthetic cache write failure' }
 $profileSettings = @{ EnablePreReleaseUpdate = $false }
