@@ -1,4 +1,78 @@
-$script:AzureImagesCatalog = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../../AzureImagesCatalog.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+$script:AzureImagesCatalog = $null
+
+function Get-AzureImagesCatalog {
+  if ($null -eq $script:AzureImagesCatalog) {
+    $script:AzureImagesCatalog = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../../AzureImagesCatalog.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+  }
+  $script:AzureImagesCatalog
+}
+
+# Kept local to each Azure module so standalone installations need no shared files.
+function Invoke-AzureCliProcess {
+  param($Command, [string[]] $Arguments, [int] $TimeoutSeconds = 300)
+
+  if ($Command.CommandType -eq 'Alias') { $Command = $Command.ResolvedCommand }
+  if ($Command.CommandType -notin 'Application', 'ExternalScript') {
+    $output = & $Command.Name @Arguments 2>&1
+    return @{ ExitCode = $LASTEXITCODE; Output = $output }
+  }
+
+  $info = [Diagnostics.ProcessStartInfo]::new($Command.Path)
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+  if ($Command.CommandType -eq 'ExternalScript') {
+    $info.FileName = if ($PSVersionTable.PSEdition -eq 'Desktop') { "$PSHOME\powershell.exe" } else { Join-Path $PSHOME 'pwsh' }
+    if ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSEdition -ne 'Desktop') { $info.FileName += '.exe' }
+    $Arguments = @('-NoProfile', '-NonInteractive', '-File', $Command.Path) + $Arguments
+  }
+  $batch = $env:OS -eq 'Windows_NT' -and $Command.Path -match '\.(cmd|bat)$'
+  if ($batch -or -not $info.PSObject.Properties['ArgumentList']) {
+    # Windows PowerShell lacks ArgumentList. Keep batch arguments quoted through cmd.exe.
+    if ($Arguments -match '["\r\n]' -or ($batch -and $Arguments -match '%')) {
+      throw 'Unsupported character in Azure CLI arguments.'
+    }
+    $info.Arguments = ($Arguments | ForEach-Object { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    if ($batch) {
+      $info.FileName = $env:ComSpec
+      $info.Arguments = '/d /v:off /s /c ""{0}" {1}"' -f $Command.Path, $info.Arguments
+    }
+  } else {
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+  }
+
+  $process = [Diagnostics.Process]::Start($info)
+  try {
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $limit = $TimeoutSeconds * 1000
+    # Short waits keep Ctrl+C responsive; one long .NET wait would block it.
+    while (-not ($process.WaitForExit(100) -and [Threading.Tasks.Task]::WaitAll(@($stdout, $stderr), 100))) {
+      if ($clock.ElapsedMilliseconds -ge $limit) {
+        throw [TimeoutException]::new("Azure CLI timed out after $TimeoutSeconds seconds.")
+      }
+    }
+    $output = $stdout.Result
+    if ($process.ExitCode -ne 0) { $output += "`n" + $stderr.Result }
+    return @{ ExitCode = $process.ExitCode; Output = $output }
+  } finally {
+    try {
+      if (-not $process.HasExited) {
+        if ($PSVersionTable.PSVersion.Major -ge 7) { $process.Kill($true) }
+        elseif ($env:OS -ne 'Windows_NT') { $process.Kill() }
+        else {
+          # .NET Framework has no Kill(entireProcessTree) overload.
+          $killer = [Diagnostics.Process]::Start("$env:SystemRoot\System32\taskkill.exe", "/PID $($process.Id) /T /F")
+          try { if (-not $killer.WaitForExit(2000)) { $killer.Kill() } } finally { $killer.Dispose() }
+        }
+        if (-not $process.WaitForExit(1000)) { $process.Kill() }
+      }
+    } catch {
+      if (-not $process.HasExited) { $process.Kill() }
+    } finally { $process.Dispose() }
+  }
+}
 
 function Invoke-AzureImagesCli {
   param([string[]] $Arguments)
@@ -10,10 +84,11 @@ function Invoke-AzureImagesCli {
 
   $ErrorActionPreference = 'Continue'
   $PSNativeCommandUseErrorActionPreference = $false
-  $output = & $azCommand @Arguments --output json --only-show-errors 2>&1
-  if ($LASTEXITCODE -ne 0) {
+  $response = Invoke-AzureCliProcess $azCommand ($Arguments + @('--output', 'json', '--only-show-errors'))
+  $output = $response.Output
+  if ($response.ExitCode -ne 0) {
     $exception = [System.InvalidOperationException]::new("Azure image lookup failed. $(($output | Out-String).Trim())")
-    $exception.Data['AzureCliExitCode'] = $LASTEXITCODE
+    $exception.Data['AzureCliExitCode'] = $response.ExitCode
     throw $exception
   }
 
@@ -163,7 +238,7 @@ function Test-AzureImageSupported {
 
   $reference = Get-AzureImageLifecycleReference $Publisher $Offer $Sku
   if (-not $reference) { return $false }
-  $entries = if ($Catalog) { $script:AzureImagesCatalog.Lifecycles } else { Get-AzureImageLifecycleData -Product $reference.Product }
+  $entries = if ($Catalog) { (Get-AzureImagesCatalog).Lifecycles } else { Get-AzureImageLifecycleData -Product $reference.Product }
   $cycle = @($entries | Where-Object { $_.Product -eq $reference.Product -and $_.Cycle -eq $reference.Cycle })
   if ($cycle.Count -ne 1) { return $false }
   $releaseDate = [datetime]::MinValue
@@ -319,15 +394,18 @@ function Get-AzureVmImage {
   if ($ListVersions -and [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($Sku)) {
     throw 'Use -ListVersions with one exact -Sku (no wildcards).'
   }
-  if ($PSCmdlet.ParameterSetName -ne 'Custom' -and $OS -ne 'All' -and $OS -notin $script:AzureImagesCatalog.Presets.OS) {
-    throw "Unknown OS '$OS'. Use OS tab completion, All, or -Publisher for an unlisted vendor."
+  if ($PSCmdlet.ParameterSetName -ne 'Custom') {
+    $catalogData = Get-AzureImagesCatalog
+    if ($OS -ne 'All' -and $OS -notin $catalogData.Presets.OS) {
+      throw "Unknown OS '$OS'. Use OS tab completion, All, or -Publisher for an unlisted vendor."
+    }
   }
   if ($PSCmdlet.ParameterSetName -eq 'Preset') {
     $queryParameters = @{}
     foreach ($key in $PSBoundParameters.Keys) {
       if ($key -ne 'OS') { $queryParameters[$key] = $PSBoundParameters[$key] }
     }
-    $presets = @($script:AzureImagesCatalog.Presets | Where-Object { $OS -eq 'All' -or $_.OS -eq $OS })
+    $presets = @($catalogData.Presets | Where-Object { $OS -eq 'All' -or $_.OS -eq $OS })
     if (@($presets.Publisher | Select-Object -Unique).Count -gt 1) {
       $publisherArguments = @('vm', 'image', 'list-publishers', '--location', $Location)
       if ($Subscription) { $publisherArguments += @('--subscription', $Subscription) }
@@ -344,13 +422,13 @@ function Get-AzureVmImage {
   $searchText = if ($Search) { $Search.Replace('_', '.') } else { $null }
   $requestedPlatform = Get-AzureImagePlatform -Architecture $Arch -Generation $Generation
   if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
-    if (-not @($script:AzureImagesCatalog.Images).Count) {
+    if (-not @($catalogData.Images).Count) {
       throw 'The bundled image catalogue has not been populated. Run the catalogue update workflow or omit -Catalog to query Azure live.'
     }
-    if (-not $IncludeUnsupported -and -not @($script:AzureImagesCatalog.Lifecycles).Count) {
+    if (-not $IncludeUnsupported -and -not @($catalogData.Lifecycles).Count) {
       throw 'The bundled catalogue has no lifecycle data. Refresh the catalogue or use -IncludeUnsupported.'
     }
-    foreach ($image in $script:AzureImagesCatalog.Images) {
+    foreach ($image in $catalogData.Images) {
       if ($PSBoundParameters.ContainsKey('OS') -and $OS -ne 'All' -and $image.OS -ne $OS) { continue }
       if ($Location -and $image.Location -ne $Location) { continue }
       if ($Publisher -and $image.Publisher -ne $Publisher) { continue }
@@ -483,14 +561,15 @@ function ConvertTo-AzureVmImageBicep {
 
 Register-ArgumentCompleter -CommandName Get-AzureVmImage -ParameterName Location -ScriptBlock {
   param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
-  @($script:AzureImagesCatalog.AvailableLocations + $script:AzureImagesCatalog.Locations | Sort-Object -Unique) |
+  $catalogData = Get-AzureImagesCatalog
+  @($catalogData.AvailableLocations + $catalogData.Locations | Sort-Object -Unique) |
   Where-Object { $_ -like "$wordToComplete*" } |
   ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }
 
 Register-ArgumentCompleter -CommandName Get-AzureVmImage -ParameterName OS -ScriptBlock {
   param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
-  @(@('All') + @($script:AzureImagesCatalog.Presets.OS) | Sort-Object -Unique) |
+  @(@('All') + @((Get-AzureImagesCatalog).Presets.OS) | Sort-Object -Unique) |
   Where-Object { $_ -like "$wordToComplete*" } |
   ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }

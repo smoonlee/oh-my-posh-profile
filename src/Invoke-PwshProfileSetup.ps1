@@ -1766,6 +1766,7 @@ function Get-PowerShellModuleDefinitions {
     [pscustomobject]@{ Name = 'PSReadLine'; Scope = 'CurrentUser' }
     [pscustomobject]@{ Name = 'PSRule'; Scope = 'CurrentUser' }
     [pscustomobject]@{ Name = 'PSRule.Rules.Azure'; Scope = 'CurrentUser' }
+    [pscustomobject]@{ Name = 'PSScriptAnalyzer'; Scope = 'CurrentUser' }
     [pscustomobject]@{ Name = 'Terminal-Icons'; Scope = 'CurrentUser' }
   )
 }
@@ -2101,10 +2102,13 @@ function Compare-PwshProfileSemanticVersion {
 function Get-PwshProfileReleasePages {
   [CmdletBinding()]
   param([string] $Uri, [hashtable] $Headers, [int] $TimeoutSec = 15)
+  $timer = [Diagnostics.Stopwatch]::StartNew()
   for ($page = 1; ; $page++) {
+    $remaining = $TimeoutSec - [math]::Floor($timer.Elapsed.TotalSeconds)
+    if ($remaining -le 0) { throw 'GitHub release discovery timed out.' }
     # Invoke-RestMethod returns the JSON array as one pipeline object.
     # Assign it directly so filtering and pagination see individual releases.
-    $items = Invoke-RestMethod -Uri "$Uri&page=$page" -Headers $Headers -TimeoutSec $TimeoutSec -ErrorAction Stop
+    $items = Invoke-RestMethod -Uri "$Uri&page=$page" -Headers $Headers -TimeoutSec $remaining -ErrorAction Stop
     $items
     if ($items.Count -lt 100) { break }
   }
@@ -2118,48 +2122,31 @@ function Get-PwshProfileGitHubRelease {
     [switch] $Prerelease
   )
 
+  $release = $null
+  $selectedVersion = $null
   try {
-    $releases = @(Get-PwshProfileReleasePages `
+    Get-PwshProfileReleasePages `
         -Uri "https://api.github.com/repos/$Repository/releases?per_page=100" `
         -Headers @{ 'User-Agent' = 'pwsh-profile-updater' } `
         -TimeoutSec 15 `
-        -ErrorAction Stop)
+        -ErrorAction Stop |
+      ForEach-Object {
+        if ($_.draft -or [bool]$_.prerelease -ne [bool]$Prerelease -or
+          [string]$_.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?<preview>(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$' -or
+          [bool]$Matches.preview -ne [bool]$Prerelease) { return }
+        $candidateVersion = $Matches.version
+        if (-not $release -or
+          (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $selectedVersion) -gt 0) {
+          $release = $_
+          $selectedVersion = $candidateVersion
+        }
+      }
   } catch {
     if ([int]$_.Exception.Response.StatusCode -eq 404) {
       return $null
     }
     throw "Could not query GitHub Releases for $Repository. $($_.Exception.Message)"
   }
-  if (-not $Prerelease) {
-    $release = $null
-    $selectedVersion = $null
-    foreach ($candidate in @($releases | Where-Object { -not $_.draft -and -not $_.prerelease })) {
-      if ([string]$candidate.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
-        continue
-      }
-      $candidateVersion = $Matches.version
-      if (-not $release -or
-        (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $selectedVersion) -gt 0) {
-        $release = $candidate
-        $selectedVersion = $candidateVersion
-      }
-    }
-    return $release
-  }
-  $release = $null
-  $selectedVersion = $null
-  foreach ($candidate in @($releases | Where-Object { -not $_.draft -and $_.prerelease })) {
-    if ([string]$candidate.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
-      continue
-    }
-    $candidateVersion = $Matches.version
-    if (-not $release -or
-      (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $selectedVersion) -gt 0) {
-      $release = $candidate
-      $selectedVersion = $candidateVersion
-    }
-  }
-
   $release
 }
 
@@ -2987,34 +2974,37 @@ function Get-PwshProfileModuleGitHubRelease {
     [object[]] $Releases
   )
 
-  if (-not $PSBoundParameters.ContainsKey('Releases')) {
-    try {
-      $Releases = @(Get-PwshProfileReleasePages `
-          -Uri "https://api.github.com/repos/$Repository/releases?per_page=100" `
-          -Headers @{ 'User-Agent' = 'pwsh-profile-module-updater' } `
-          -TimeoutSec 15 `
-          -ErrorAction Stop)
-    } catch {
-      throw "Could not query module releases for $ModuleName. $($_.Exception.Message)"
-    }
-  }
-
   $escapedName = [regex]::Escape($ModuleName)
   $selected = $null
   $selectedVersion = $null
-  foreach ($candidate in @($Releases | Where-Object { -not $_.draft })) {
+  $selectRelease = {
+    $candidate = $_
+    if (-not $candidate -or $candidate.draft) { return }
     if ([string]$candidate.tag_name -notmatch "^$escapedName-v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$") {
-      continue
+      return
     }
     $candidateVersion = $Matches.version
     $isPrerelease = [bool]$Matches.prerelease
     if ([bool]$candidate.prerelease -ne $isPrerelease -or ($isPrerelease -and -not $Prerelease)) {
-      continue
+      return
     }
     if (-not $selected -or
       (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $selectedVersion) -gt 0) {
       $selected = $candidate
       $selectedVersion = $candidateVersion
+    }
+  }
+  if ($PSBoundParameters.ContainsKey('Releases')) {
+    $Releases | ForEach-Object -Process $selectRelease
+  } else {
+    try {
+      Get-PwshProfileReleasePages `
+        -Uri "https://api.github.com/repos/$Repository/releases?per_page=100" `
+        -Headers @{ 'User-Agent' = 'pwsh-profile-module-updater' } `
+        -TimeoutSec 15 `
+        -ErrorAction Stop | ForEach-Object -Process $selectRelease
+    } catch {
+      throw "Could not query module releases for $ModuleName. $($_.Exception.Message)"
     }
   }
   $selected
@@ -3265,28 +3255,28 @@ function Invoke-PwshProfileIndependentModuleUpdates {
     [switch] $Prerelease
   )
 
+  $latest = @{}
   try {
-    $releases = @(Get-PwshProfileReleasePages `
+    Get-PwshProfileReleasePages `
         -Uri "https://api.github.com/repos/$Repository/releases?per_page=100" `
         -Headers @{ 'User-Agent' = 'pwsh-profile-module-updater' } `
         -TimeoutSec 15 `
-        -ErrorAction Stop)
+        -ErrorAction Stop |
+      ForEach-Object {
+        if ($_.draft -or [string]$_.tag_name -notmatch '^(?<moduleName>PwshProfile\.[A-Za-z0-9_.-]+)-v') { return }
+        $name = $Matches.moduleName
+        $latest[$name] = Get-PwshProfileModuleGitHubRelease -ModuleName $name `
+          -Prerelease:$Prerelease -Releases @($latest[$name], $_)
+      }
   } catch {
     Write-PwshProfileStatus -Stage 'Module' -Type Warning -Message "Could not query independent module releases. $($_.Exception.Message)"
     return $false
   }
 
-  $moduleNames = @(
-    foreach ($release in $releases) {
-      if (-not $release.draft -and
-        [string]$release.tag_name -match '^(?<moduleName>PwshProfile\.[A-Za-z0-9_.-]+)-v') {
-        $Matches.moduleName
-      }
-    }
-  ) | Sort-Object -Unique
   $paths = Get-PwshProfileLocalStorePaths
   $success = $true
-  foreach ($moduleName in $moduleNames) {
+  foreach ($moduleName in ($latest.Keys | Sort-Object)) {
+    if (-not $latest[$moduleName]) { continue }
     $manifestPath = Join-Path $paths.Modules "$moduleName\$moduleName.psd1"
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { continue }
     try {
@@ -3294,7 +3284,7 @@ function Invoke-PwshProfileIndependentModuleUpdates {
             -ModuleName $moduleName `
             -Repository $Repository `
             -Prerelease:$Prerelease `
-            -Releases $releases)) {
+            -Releases @($latest[$moduleName]))) {
         $success = $false
       }
     } catch {

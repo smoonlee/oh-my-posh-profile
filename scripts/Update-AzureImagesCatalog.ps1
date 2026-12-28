@@ -222,16 +222,5 @@ foreach ($target in $releaseTargets) {
     $writes[$changelogPath] = $changelog.Insert($heading.Index, $notes)
 }
 
-$utf8 = [Text.UTF8Encoding]::new($false)
-foreach ($entry in $writes.GetEnumerator()) {
-    if ([IO.File]::ReadAllText($entry.Key) -ceq $entry.Value) { continue }
-    $temporary = "$($entry.Key).$([guid]::NewGuid().ToString('N')).tmp"
-    try {
-        [IO.File]::WriteAllText($temporary, $entry.Value, $utf8)
-        [IO.File]::Replace($temporary, $entry.Key, "$temporary.bak")
-    } finally {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
-        if (Test-Path -LiteralPath "$temporary.bak") { Remove-Item -LiteralPath "$temporary.bak" -Force }
-    }
-}
+& (Join-Path $PSScriptRoot 'Set-FileSetContent.ps1') -Files $writes
 Write-Host "Catalogue contains $($catalog.Images.Count) image entries. Semantic change: $changed."

@@ -536,6 +536,22 @@ or the baseline is missing or invalid, reinstall:
 > PowerShell configuration folders, including unrelated user modules, profiles
 > and backups, as well as the managed store and installer state.
 
+### Cleaning up old backups
+
+Updates and repairs keep timestamped `.bak` and `.bak.recovery` files.
+`Clear-PwshProfileBackup` removes older ones from the profile store and the
+PowerShell profile folders, keeping the newest three generations of each file:
+
+```powershell
+Clear-PwshProfileBackup -WhatIf     # Preview
+Clear-PwshProfileBackup             # Remove
+Clear-PwshProfileBackup -Keep 1     # Keep only the latest backup of each file
+```
+
+It only removes names written by the installer, updater and repair commands,
+and refuses to run while `update-journal.json` shows an interrupted update.
+Windows Terminal settings backups are not touched.
+
 ### Selective uninstall
 
 To stop loading just one module, use its disable switch, for example
@@ -572,8 +588,8 @@ Set-Location oh-my-posh-profile
 It still performs syntax, JSON, manifest, version, hash, staging, backup, and
 rollback checks. Use it only for development.
 
-Keep the entire checkout for local setup. Source imports read the root
-`AzureImagesCatalog.json`; local setup and both release workflows embed it
+Keep the entire checkout for local setup. Source modules read the root
+`AzureImagesCatalog.json` on first catalogue use; local setup and both release workflows embed it
 in the staged Azure Images module so installed copies work offline.
 
 To refresh only locally installed runtime files and their baseline:
@@ -606,6 +622,28 @@ CI also checks local Markdown links, headings and PowerShell examples against
 the available commands and parameters. Run [Test-Documentation.ps1](scripts/Test-Documentation.ps1)
 from PowerShell 7 for the same check. [Test-StaticAnalysis.ps1](scripts/Test-StaticAnalysis.ps1)
 runs the targeted lint rules with PSScriptAnalyzer 1.24.0.
+
+### Profile performance and Pester
+
+On Windows with PowerShell 7, Pester 6.2.0 and Oh My Posh on PATH, run
+`pwsh -NoProfile -Command "Invoke-Pester -Path .\tests -Output Detailed"`
+from the repository root. The suite uses temporary profile stores and mocked
+web requests. It does not install the profile or change your settings.
+
+For a single benchmark run `pwsh -NoProfile -NonInteractive -File .\tests\Measure-Profile.ps1`
+with optional modules disabled, or run
+`pwsh -NoProfile -NonInteractive -File .\tests\Measure-Profile.ps1 -AllModules`
+to enable all eight. The script
+is intended for a fresh child process, **not** for dot-sourcing. It measures
+profile execution with a fresh update cache and simulated readline host,
+excluding process launch and first prompt rendering. After five warm-ups it
+reports median and p95 times, managed heap change after collection and handle
+change over 50 reloads.
+
+CI retains NUnit XML and both JSON reports in the **profile-results** artifact for 14 days.
+Compare like-for-like runner and tool versions. Timing is informational;
+duplicate prompts, subscriptions or jobs fail validation, as do increases of
+8 MiB or more in managed memory or 25 or more process handles.
 
 ## Releases and maintenance
 

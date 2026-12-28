@@ -1,5 +1,13 @@
 # PwshProfile.TlsCertificate changelog
 
+## [1.0.4] - 2026-12-28
+
+- Run the OpenSSL executable with a 60-second deadline covering stdin, process
+  exit, and draining stdout and stderr. Terminate hung processes on timeout.
+- Resolve relative paths given to `Get-TlsCertificate -Path` against the
+  current PowerShell location.
+- Split older RC2-encrypted PFX files by retrying with OpenSSL's `-legacy` provider.
+
 ## [1.0.3] - 2026-11-11
 
 - Stage PFX creation and preserve an existing destination when OpenSSL fails,

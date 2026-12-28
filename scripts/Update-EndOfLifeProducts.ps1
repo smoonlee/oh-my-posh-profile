@@ -29,11 +29,6 @@ $catalog = [ordered]@{
 }
 
 $catalogJson = $catalog | ConvertTo-Json -Depth 4
-[System.IO.File]::WriteAllText(
-  [System.IO.Path]::GetFullPath($CatalogPath),
-  "$catalogJson`n",
-  [System.Text.UTF8Encoding]::new($false)
-)
 
 $moduleScript = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($ModuleScriptPath))
 $indent = '    '
@@ -60,10 +55,9 @@ if ($moduleScript -notmatch $markerPattern) {
 }
 
 $updatedModuleScript = [regex]::Replace($moduleScript, $markerPattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $generatedBlock })
-[System.IO.File]::WriteAllText(
-  [System.IO.Path]::GetFullPath($ModuleScriptPath),
-  $updatedModuleScript,
-  [System.Text.UTF8Encoding]::new($false)
-)
+& (Join-Path $PSScriptRoot 'Set-FileSetContent.ps1') -Files ([ordered]@{
+    $CatalogPath      = "$catalogJson`n"
+    $ModuleScriptPath = $updatedModuleScript
+  })
 
 Write-Host "Generated $($products.Count) endoflife.date products."

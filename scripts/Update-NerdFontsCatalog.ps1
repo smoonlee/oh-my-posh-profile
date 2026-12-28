@@ -71,11 +71,6 @@ $catalog = [ordered]@{
 }
 
 $catalogJson = $catalog | ConvertTo-Json -Depth 5
-[System.IO.File]::WriteAllText(
-  [System.IO.Path]::GetFullPath($CatalogPath),
-  "$catalogJson`n",
-  [System.Text.UTF8Encoding]::new($false)
-)
 
 $setupScript = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($SetupScriptPath))
 $indent = "`t"
@@ -102,10 +97,9 @@ if ($setupScript -notmatch $markerPattern) {
 }
 
 $updatedSetupScript = [regex]::Replace($setupScript, $markerPattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $generatedBlock })
-[System.IO.File]::WriteAllText(
-  [System.IO.Path]::GetFullPath($SetupScriptPath),
-  $updatedSetupScript,
-  [System.Text.UTF8Encoding]::new($false)
-)
+& (Join-Path $PSScriptRoot 'Set-FileSetContent.ps1') -Files ([ordered]@{
+    $CatalogPath     = "$catalogJson`n"
+    $SetupScriptPath = $updatedSetupScript
+  })
 
 Write-Host "Generated $($fonts.Count) fonts for Nerd Fonts $($catalog.NerdFontsVersion)."

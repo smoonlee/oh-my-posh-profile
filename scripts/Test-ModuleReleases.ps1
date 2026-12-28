@@ -47,7 +47,7 @@ foreach ($moduleName in $moduleNames) {
     $global:PwshModuleReleaseTestState.Exists = $scenario -in @('retry-draft','wrong-commit')
     $global:PwshModuleReleaseTestState.Created = 0
     $failure = $null
-    try { & "$PSScriptRoot/Ensure-PwshProfileModuleTag.ps1" -Repository test/repository -Tag $global:PwshModuleReleaseTestState.Tag -Commit $commit } catch { $failure = $_ }
+    try { & "$PSScriptRoot/Set-PwshProfileModuleTag.ps1" -Repository test/repository -Tag $global:PwshModuleReleaseTestState.Tag -Commit $commit } catch { $failure = $_ }
     if ($scenario -in @('new','retry-draft')) {
       if ($failure) { throw $failure }
       $expectedCreates = if ($scenario -eq 'new') { 1 } else { 0 }
@@ -70,7 +70,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('module-discovery-' + [guid]::
 $null = New-Item -ItemType Directory -Path $testRoot
 $global:PwshModuleReleaseTestState.ReleaseFixture = @(
   foreach ($name in ($moduleNames + 'PwshProfile.NotInstalled')) {
-    foreach ($version in @('1.0.1','1.0.2')) {
+    foreach ($version in @('1.0.1','1.0.2','1.0.0')) {
       [pscustomobject]@{ tag_name = "$name-v$version"; draft = $false; prerelease = $false }
     }
     [pscustomobject]@{ tag_name = "$name-v9.0.0"; draft = $true; prerelease = $false }
@@ -82,6 +82,7 @@ function Get-PwshProfileLocalStorePaths { @{ Modules = $testRoot } }
 function Write-PwshProfileStatus { param($Stage, $Type, $Message) }
 function Invoke-PwshProfileModuleUpdate {
   param($ModuleName, $Repository, [switch]$Prerelease, $Releases)
+  if (@($Releases).Count -ne 1) { throw 'Expected only the latest release for the requested module.' }
   $selected = Get-PwshProfileModuleGitHubRelease @PSBoundParameters
   if ($selected.tag_name -ne "$ModuleName-v1.0.2") { throw 'Wrong module release selected' }
   $global:PwshModuleReleaseTestState.Visited.Add($ModuleName)

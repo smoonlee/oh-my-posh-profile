@@ -1,5 +1,5 @@
 param (
-    [ValidateSet('Images', 'Compute', 'All')]
+    [ValidateSet('Images', 'Compute', 'Kubernetes', 'All')]
     [string] $Module = 'All'
 )
 
@@ -18,6 +18,72 @@ function Assert-DiscoveryThrows {
         throw
     }
     throw "Expected failure matching '$Pattern'."
+}
+
+function Test-AzureCliTimeout {
+    param($AzureModule)
+
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('azure-cli-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $root
+    try {
+        $marker = Join-Path $root 'process.txt'
+        $shell = (Get-Process -Id $PID).Path
+        $code = "[IO.File]::WriteAllText('$($marker.Replace("'", "''"))', [string]`$PID); Start-Sleep 30"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+        $command = Get-Command $shell
+        if ($env:OS -eq 'Windows_NT') {
+            # Exercise the usual az.cmd launcher and verify its child is stopped too.
+            $launcher = Join-Path $root 'az.cmd'
+            ('@"{0}" %*' -f $shell) | Set-Content -LiteralPath $launcher -Encoding Ascii
+            $command = Get-Command $launcher
+        }
+        $result = & $AzureModule {
+            param($cli)
+            Invoke-AzureCliProcess -Command $cli -Arguments @('-NoProfile', '-NonInteractive', '-Command', "[Console]::Error.Write(('x' * 131072)); '[]'")
+        } $command
+        Assert-Discovery ($result.ExitCode -eq 0 -and $result.Output.Trim() -eq '[]') 'Native CLI stderr must drain without blocking or corrupting JSON.'
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        Assert-DiscoveryThrows {
+            & $AzureModule {
+                param($cli, $payload)
+                Invoke-AzureCliProcess -Command $cli -Arguments @('-NoProfile', '-NonInteractive', '-EncodedCommand', $payload) -TimeoutSeconds 3
+            } $command $encoded
+        } '*Azure CLI timed out*'
+        Assert-Discovery ($timer.Elapsed.TotalSeconds -lt 12) 'CLI cleanup exceeded its deadline.'
+        $childId = [int](Get-Content -LiteralPath $marker -Raw)
+        $child = Get-Process -Id $childId -ErrorAction Ignore
+        if ($child) {
+            try {
+                Assert-Discovery ($child.WaitForExit(1500)) "Azure CLI child $childId survived timeout."
+            } finally {
+                if (-not $child.HasExited) { Stop-Process -Id $childId -ErrorAction Ignore }
+                $child.Dispose()
+            }
+        }
+        "PASS: $($AzureModule.Name) terminates a hung CLI."
+        # Ctrl+C is a pipeline stop; it must not wait for the CLI to finish.
+        $runner = [powershell]::Create()
+        try {
+            $null = $runner.AddScript({
+                    param($manifest, $cliPath)
+                    $loaded = Import-Module $manifest -PassThru
+                    & $loaded {
+                        param($cli)
+                        Invoke-AzureCliProcess -Command (Get-Command $cli) -Arguments @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 20')
+                    } $cliPath
+                }).AddArgument([IO.Path]::ChangeExtension($AzureModule.Path, 'psd1')).AddArgument($command.Source)
+            $null = $runner.BeginInvoke()
+            Start-Sleep -Seconds 3
+            $timer.Restart()
+            $runner.Stop()
+            Assert-Discovery ($timer.Elapsed.TotalSeconds -lt 8) 'Stopping the pipeline must interrupt a running CLI call.'
+        } finally {
+            $runner.Dispose()
+        }
+        "PASS: $($AzureModule.Name) CLI calls can be cancelled."
+    } finally {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
 }
 
 $global:AzureDiscoveryTestState = @{
@@ -101,11 +167,23 @@ function global:Invoke-RestMethod {
 }
 
 try {
+    if ($Module -in @('Kubernetes', 'All')) {
+        $manifest = Join-Path $PSScriptRoot '..\src\modules\PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psd1'
+        $aksModule = Import-Module $manifest -Force -PassThru
+        try {
+            Test-AzureCliTimeout $aksModule
+        } finally {
+            Remove-Module $aksModule
+        }
+    }
     if ($Module -in @('Images', 'All')) {
         $manifest = Join-Path $PSScriptRoot '../src/modules/PwshProfile.AzureImages/PwshProfile.AzureImages.psd1'
         $null = Test-ModuleManifest -Path $manifest
         Import-Module $manifest -Force
         $imageModule = Get-Module PwshProfile.AzureImages
+        Test-AzureCliTimeout $imageModule
+        $null = [pscustomobject]@{ Publisher = 'Canonical'; Offer = 'ubuntu'; Sku = 'server'; Version = 'latest' } | ConvertTo-AzureVmImageBicep
+        Assert-Discovery (& $imageModule { $null -eq $script:AzureImagesCatalog }) 'Import and Bicep formatting must not parse the image catalogue.'
         $global:AzureDiscoveryTestState.LifecycleCalls = 0
         $global:AzureDiscoveryTestState.LifecycleResponses = @{
             windows = @(
@@ -484,7 +562,7 @@ try {
             $updated = Get-Content $catalogPath -Raw | ConvertFrom-Json
             Assert-Discovery ((Get-FileHash $sourceScript).Hash -eq $sourceHash) 'Refresh must not rewrite the source module.'
             $sourceModule = Import-Module (Join-Path $tempModuleRoot 'PwshProfile.AzureImages.psd1') -Force -PassThru
-            Assert-Discovery ((& $sourceModule { $script:AzureImagesCatalog.Images.Count }) -eq 6) 'Source module must read its own repository catalogue.'
+            Assert-Discovery ((& $sourceModule { (Get-AzureImagesCatalog).Images.Count }) -eq 6) 'Source module must read its own repository catalogue.'
             $exporter = Join-Path $PSScriptRoot 'Export-AzureImagesModule.ps1'
             $stage = Join-Path $catalogRoot 'stage/modules/PwshProfile.AzureImages'
             $null = New-Item -ItemType Directory -Path $stage -Force
@@ -496,10 +574,12 @@ try {
             Assert-Discovery ((Get-FileHash $stagedScript).Hash -eq $stageHash -and (Get-FileHash $sourceScript).Hash -eq $sourceHash) 'Packaging must be deterministic and leave source unchanged.'
             Move-Item -LiteralPath $catalogPath -Destination "$catalogPath.saved"
             try {
+                Assert-Discovery ((& $sourceModule { (Get-AzureImagesCatalog).Images.Count }) -eq 6) 'Source module must cache the catalogue after its first read.'
                 $stagedModule = Import-Module $stagedScript -Force -PassThru
+                Assert-Discovery (& $stagedModule { $null -eq $script:AzureImagesCatalog }) 'Staged import must defer parsing the embedded catalogue.'
+                Assert-Discovery (@(Get-AzureVmImage -Catalog -OS All -Expanded -IncludeUnsupported).Count -eq 6) 'Staged module must support standalone offline discovery.'
                 $snapshot = & $stagedModule { $script:AzureImagesCatalog }
                 Assert-Discovery (($snapshot | ConvertTo-Json -Depth 10 -Compress) -ceq ($updated | ConvertTo-Json -Depth 10 -Compress)) 'Staged module must contain the complete refreshed catalogue without a JSON sidecar.'
-                Assert-Discovery (@(Get-AzureVmImage -Catalog -OS All -Expanded -IncludeUnsupported).Count -eq 6) 'Staged module must support standalone offline discovery.'
             } finally {
                 Move-Item -LiteralPath "$catalogPath.saved" -Destination $catalogPath
             }
@@ -628,6 +708,7 @@ try {
         Assert-Discovery ($global:AzureDiscoveryTestState.Calls.Count -eq $callCount) 'Invalid filters reached Azure.'
         Assert-Discovery ($global:AzureDiscoveryTestState.PriceCalls -eq 0 -and -not $sizes[0].PSObject.Properties['RetailHourly']) 'Default discovery must not fetch or add pricing.'
         $computeModule = (Get-Command Get-AzureVmSize).Module
+        Test-AzureCliTimeout $computeModule
         $global:AzureDiscoveryTestState.PriceCalls = 0
         $basePrice = @{
             serviceName = 'Virtual Machines'; armRegionName = 'uksouth'; currencyCode = 'USD'; type = 'Consumption'

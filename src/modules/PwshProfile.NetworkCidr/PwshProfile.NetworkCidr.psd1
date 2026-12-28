@@ -1,6 +1,6 @@
 @{
   RootModule = 'PwshProfile.NetworkCidr.psm1'
-  ModuleVersion = '1.0.0'
+  ModuleVersion = '1.0.1'
   GUID = '80c37eb7-0dfb-49ba-aa45-e30e2db75c22'
   Author = 'smoonlee'
   Description = 'Optional Pwsh Profile module for standard, Azure, AWS, and GCP IPv4 CIDR calculations.'

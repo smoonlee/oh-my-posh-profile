@@ -41,7 +41,8 @@ $notes += '- Lifecycle dates continue to be fetched live when queried.'
 $newline = if ($changelog.Contains("`r`n")) { "`r`n" } else { "`n" }
 $changelog = $changelog.Insert($heading.Index, (($notes -join $newline) + $newline + $newline))
 $manifest = [regex]::Replace($manifest, $modulePattern, [Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + "'$moduleVersion'" })
-$utf8 = [Text.UTF8Encoding]::new($false)
-[IO.File]::WriteAllText($manifestPath, $manifest, $utf8)
-[IO.File]::WriteAllText($changelogPath, $changelog, $utf8)
+& (Join-Path $PSScriptRoot 'Set-FileSetContent.ps1') -Files ([ordered]@{
+    $manifestPath  = $manifest
+    $changelogPath = $changelog
+  })
 Write-Host "Prepared independent PwshProfile.EndOfLife release $moduleVersion."

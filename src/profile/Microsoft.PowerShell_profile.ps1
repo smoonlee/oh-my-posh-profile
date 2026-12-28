@@ -3,7 +3,7 @@
     PowerShell profile configuration.
 #>
 
-$script:PwshProfileVersion = '4.1.0'
+$script:PwshProfileVersion = '4.2.0'
 $script:PwshProfileRepository = 'smoonlee/oh-my-posh-profile'
 $script:PwshProfileStorePath = Join-Path $env:APPDATA 'PwshProfile'
 $global:PwshProfileVersion = $script:PwshProfileVersion
@@ -11,12 +11,15 @@ $global:PwshProfileVersion = $script:PwshProfileVersion
 function global:Get-PwshProfileReleasePages {
   [CmdletBinding()]
   param([string] $Uri, [hashtable] $Headers, [int] $TimeoutSec = 15)
+  $timer = [Diagnostics.Stopwatch]::StartNew()
   for ($page = 1; ; $page++) {
-    # Invoke-RestMethod returns the JSON array as one pipeline object.
-    # Assign it directly so filtering and pagination see individual releases.
-    $items = Invoke-RestMethod -Uri "$Uri&page=$page" -Headers $Headers -TimeoutSec $TimeoutSec -ErrorAction Stop
+    # Share one time budget across pages. A zero request timeout means unlimited.
+    $remaining = [Math]::Ceiling($TimeoutSec - $timer.Elapsed.TotalSeconds)
+    if ($remaining -le 0) { throw 'Release discovery timed out.' }
+    $items = Invoke-RestMethod -Uri "$Uri&page=$page" -Headers $Headers -TimeoutSec $remaining -ErrorAction Stop
     $items
     if ($items.Count -lt 100) { break }
+    $items = $null
   }
 }
 
@@ -86,7 +89,9 @@ function global:Compare-PwshProfileSemanticVersion {
 function global:Get-PwshProfile {
   [CmdletBinding()]
   param (
-    [switch] $SettingsOnly
+    [switch] $SettingsOnly,
+    [Parameter(DontShow)]
+    [switch] $Startup
   )
 
   $storePath = Join-Path $env:APPDATA 'PwshProfile'
@@ -125,21 +130,36 @@ function global:Get-PwshProfile {
     }
   }
 
+  # Startup needs paths and opt-ins only. Leave installed-version reads to
+  # the cached update check and preserve the public -SettingsOnly result.
+  if ($Startup) {
+    return [pscustomobject]@{
+      EnablePreReleaseUpdate = $enablePreReleaseUpdate
+      OptionalModules = @(foreach ($shortName in $definitions.Keys) {
+        $name = "PwshProfile.$shortName"
+        [pscustomobject]@{
+          Name = $name
+          Enabled = [bool]$settings."enable$shortName"
+          Path = Join-Path $storePath "modules\$name\$name.psd1"
+        }
+      })
+    }
+  }
+
   $stableVersion = $null
   $previewVersion = $null
   $latestIndependentModuleVersions = @{}
   $remoteQuerySucceeded = $false
   if (-not $SettingsOnly) {
     try {
-      $releases = Get-PwshProfileReleasePages `
+      Get-PwshProfileReleasePages `
         -Uri 'https://api.github.com/repos/smoonlee/oh-my-posh-profile/releases?per_page=100' `
         -Headers @{ 'User-Agent' = 'pwsh-profile-status' } `
         -TimeoutSec 15 `
-        -ErrorAction Stop
-      $remoteQuerySucceeded = $true
-      foreach ($release in @($releases | Where-Object { -not $_.draft })) {
-        if ([string]$release.tag_name -match '^(?<moduleName>PwshProfile\.[A-Za-z0-9_.-]+)-v(?<moduleVersion>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$' -and
-          -not $release.prerelease) {
+        -ErrorAction Stop | ForEach-Object {
+        if ($_.draft) { return }
+        if ([string]$_.tag_name -match '^(?<moduleName>PwshProfile\.[A-Za-z0-9_.-]+)-v(?<moduleVersion>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$' -and
+          -not $_.prerelease) {
           $candidateModuleName = $Matches.moduleName
           $candidateModuleVersion = $Matches.moduleVersion
           if (-not $latestIndependentModuleVersions.ContainsKey($candidateModuleName) -or
@@ -147,14 +167,14 @@ function global:Get-PwshProfile {
             $latestIndependentModuleVersions[$candidateModuleName] = $candidateModuleVersion
           }
         }
-        if ([string]$release.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
-          continue
+        if ([string]$_.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
+          return
         }
 
         $candidateVersion = $Matches.version
         $isPreview = [bool]$Matches.prerelease
-        if ([bool]$release.prerelease -ne $isPreview) {
-          continue
+        if ([bool]$_.prerelease -ne $isPreview) {
+          return
         }
 
         if ($isPreview) {
@@ -167,7 +187,10 @@ function global:Get-PwshProfile {
           $stableVersion = $candidateVersion
         }
       }
+      $remoteQuerySucceeded = $true
     } catch {
+      $stableVersion = $previewVersion = $null
+      $latestIndependentModuleVersions.Clear()
       Write-Warning "Could not query published Pwsh Profile versions. $($_.Exception.Message)"
     }
   }
@@ -285,6 +308,7 @@ function global:Get-PwshProfile {
   foreach ($module in $moduleStatuses) {
     $result.PSObject.Properties.Add([psnoteproperty]::new("Enable$($module.ShortName)", $module.Enabled))
   }
+  if (Test-Path -LiteralPath Function:\Register-PwshProfileStatusFormat) { Register-PwshProfileStatusFormat }
   $result
 }
 
@@ -616,6 +640,69 @@ function global:Repair-PwshProfile {
   }
 }
 
+function global:Clear-PwshProfileBackup {
+  <#
+  .SYNOPSIS
+      Removes old installer backups, keeping the newest ones for each file.
+  .PARAMETER Keep
+      Number of backup generations to keep for each file. Defaults to 3.
+  .EXAMPLE
+      Clear-PwshProfileBackup -WhatIf
+  .EXAMPLE
+      Clear-PwshProfileBackup -Keep 1
+  #>
+  [CmdletBinding(SupportsShouldProcess)]
+  param (
+    [ValidateRange(1, 100)]
+    [int] $Keep = 3,
+
+    [Parameter(DontShow)]
+    [string] $DocumentsPath = [Environment]::GetFolderPath('MyDocuments')
+  )
+
+  $root = Join-Path $env:APPDATA 'PwshProfile'
+  if (Test-Path -LiteralPath (Join-Path $root 'update-journal.json')) {
+    throw 'An interrupted update still needs its backups. Recover it before removing any.'
+  }
+
+  $files = @(
+    if (Test-Path -LiteralPath $root -PathType Container) {
+      Get-ChildItem -LiteralPath $root -File -Recurse -Force -ErrorAction Stop
+    }
+    foreach ($folder in 'PowerShell', 'WindowsPowerShell') {
+      $directory = Join-Path $DocumentsPath $folder
+      # A linked folder shows the same files as its target, which is scanned itself.
+      if ((Test-Path -LiteralPath $directory -PathType Container) -and
+        -not (Get-Item -LiteralPath $directory -Force).LinkType) {
+        Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction Stop |
+        Where-Object Name -Like 'Microsoft.PowerShell_profile.ps1.*'
+      }
+    }
+  )
+
+  # Only the exact names written by the installer, updater and repair commands.
+  $pattern = '^(?<original>.+?)\.(?:(?<stamp>\d{14})(?:\.[a-f0-9]{32})?|[a-f0-9]{32})\.bak(?:\.recovery)?$'
+  $backups = foreach ($file in $files) {
+    if ($file.Name -cnotmatch $pattern) { continue }
+    [pscustomobject]@{
+      File       = $file
+      Original   = Join-Path $file.DirectoryName $Matches.original
+      Generation = if ($Matches.stamp) { $Matches.stamp } else { $file.LastWriteTimeUtc.ToString('yyyyMMddHHmmss') }
+    }
+  }
+
+  foreach ($original in @($backups | Group-Object Original)) {
+    $expired = @($original.Group | Group-Object Generation | Sort-Object Name -Descending | Select-Object -Skip $Keep)
+    foreach ($backup in @($expired.Group)) {
+      if (-not $backup) { continue }
+      if ($PSCmdlet.ShouldProcess($backup.File.FullName, 'Remove backup')) {
+        Remove-Item -LiteralPath $backup.File.FullName -Force -ErrorAction Stop
+        [pscustomobject]@{ Removed = $backup.File.FullName; Bytes = $backup.File.Length }
+      }
+    }
+  }
+}
+
 function global:Update-PwshProfile {
   [CmdletBinding()]
   param (
@@ -683,10 +770,11 @@ function Start-PwshProfileUpdateCheck {
 
   $channel = if ($Prerelease) { 'prerelease' } else { 'stable' }
   $statePath = Join-Path $StorePath 'update-state.json'
+  $snapshot = $null
   $state = if (Test-Path -LiteralPath $statePath -PathType Leaf) {
     try {
-      Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop |
-      ConvertFrom-Json -ErrorAction Stop
+      $snapshot = [IO.File]::ReadAllText($statePath)
+      $snapshot | ConvertFrom-Json -ErrorAction Stop
     } catch {
       $null
     }
@@ -752,9 +840,7 @@ function Start-PwshProfileUpdateCheck {
     return
   }
 
-  if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
-      [System.Runtime.InteropServices.OSPlatform]::Windows
-    )) {
+  if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     return
   }
 
@@ -775,7 +861,6 @@ function Start-PwshProfileUpdateCheck {
     error           = $null
   }
   $pendingJson = $pendingState | ConvertTo-Json -Depth 3
-  [System.IO.File]::WriteAllText($statePath, "$pendingJson`n", [System.Text.UTF8Encoding]::new($false))
 
   $escapedStatePath = $statePath.Replace("'", "''")
   $escapedRepository = $Repository.Replace("'", "''")
@@ -788,6 +873,7 @@ __COMPARE_FUNCTION_BODY__
 __RELEASE_PAGES_FUNCTION__
 
 $statePath = '__STATE_PATH__'
+$updateAttemptId = '__UPDATE_ATTEMPT_ID__'
 $repository = '__REPOSITORY__'
 $prerelease = [bool]::Parse('__PRERELEASE__')
 $channel = if ($prerelease) { 'prerelease' } else { 'stable' }
@@ -802,72 +888,58 @@ $state = [ordered]@{
   error = $null
 }
 try {
-  $releases = Get-PwshProfileReleasePages -Uri "https://api.github.com/repos/$repository/releases?per_page=100" -Headers @{ 'User-Agent' = 'pwsh-profile-update-check' } -TimeoutSec 5 -ErrorAction Stop
-  if ($prerelease) {
-    $release = $null
-    $selectedVersion = $null
-    foreach ($candidate in @($releases | Where-Object { -not $_.draft -and $_.prerelease })) {
-      if ([string]$candidate.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
-        continue
-      }
+  Get-PwshProfileReleasePages -Uri "https://api.github.com/repos/$repository/releases?per_page=100" -Headers @{ 'User-Agent' = 'pwsh-profile-update-check' } -TimeoutSec 5 -ErrorAction Stop | ForEach-Object {
+    if ($_.draft) { return }
+    $tag = [string]$_.tag_name
+    if (-not $_.prerelease -and $tag -match '^(?<moduleName>PwshProfile\.[A-Za-z0-9_.-]+)-v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$') {
+      $moduleName = $Matches.moduleName
       $candidateVersion = $Matches.version
-      if (-not $release -or
-        (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $selectedVersion) -gt 0) {
-        $release = $candidate
-        $selectedVersion = $candidateVersion
+      $currentModule = $state.latestModules[$moduleName]
+      if (-not $currentModule -or
+        (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $currentModule.version) -gt 0) {
+        $state.latestModules[$moduleName] = [ordered]@{ version = $candidateVersion; tag = $tag }
       }
+      return
     }
-  }
-  else {
-    $release = $null
-    $selectedVersion = $null
-    foreach ($candidate in @($releases | Where-Object { -not $_.draft -and -not $_.prerelease })) {
-      if ([string]$candidate.tag_name -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
-        continue
-      }
-      $candidateVersion = $Matches.version
-      if (-not $release -or
-        (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $selectedVersion) -gt 0) {
-        $release = $candidate
-        $selectedVersion = $candidateVersion
-      }
-    }
-  }
-
-  if ($release) {
-    $state.latestVersion = $selectedVersion
-    $state.latestTag = [string]$release.tag_name
-    $state.releaseUrl = [string]$release.html_url
-  } else {
-    $state.error = "No published $channel profile release is available."
-  }
-  foreach ($candidate in @($releases | Where-Object { -not $_.draft -and -not $_.prerelease })) {
-    if ([string]$candidate.tag_name -notmatch '^(?<moduleName>PwshProfile\.[A-Za-z0-9_.-]+)-v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$') {
-      continue
-    }
-    $moduleName = $Matches.moduleName
+    if ([bool]$_.prerelease -ne $prerelease -or
+      $tag -notmatch '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$' -or
+      [bool]$Matches.prerelease -ne $prerelease) { return }
     $candidateVersion = $Matches.version
-    $currentModule = $state.latestModules[$moduleName]
-    if (-not $currentModule -or
-      (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $currentModule.version) -gt 0) {
-      $state.latestModules[$moduleName] = [ordered]@{
-        version = $candidateVersion
-        tag = [string]$candidate.tag_name
-      }
+    if (-not $state.latestVersion -or
+      (Compare-PwshProfileSemanticVersion -Left $candidateVersion -Right $state.latestVersion) -gt 0) {
+      $state.latestVersion = $candidateVersion
+      $state.latestTag = $tag
+      $state.releaseUrl = [string]$_.html_url
     }
   }
+  if (-not $state.latestVersion) { $state.error = "No published $channel profile release is available." }
 }
 catch {
+  $state.latestVersion = $state.latestTag = $state.releaseUrl = $null
+  $state.latestModules.Clear()
   $state.error = $_.Exception.Message
 }
 $json = $state | ConvertTo-Json -Depth 3
-$temporaryPath = "$statePath.$PID.tmp"
-[System.IO.File]::WriteAllText($temporaryPath, "$json`n", [System.Text.UTF8Encoding]::new($false))
-Move-Item -LiteralPath $temporaryPath -Destination $statePath -Force -ErrorAction Stop
+$temporaryPath = "$statePath.$updateAttemptId.tmp"
+try {
+  $lock = [IO.File]::Open("$statePath.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+} catch { return }
+try {
+  try {
+    $pending = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json -ErrorAction Stop
+  } catch { return }
+  if ($pending.updateAttemptId -ne $updateAttemptId -or $pending.channel -ne $channel) { return }
+  [IO.File]::WriteAllText($temporaryPath, "$json`n", [Text.UTF8Encoding]::new($false))
+  [IO.File]::Replace($temporaryPath, $statePath, [NullString]::Value)
+} finally {
+  $lock.Dispose()
+  Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Ignore
+}
 '@
   $checkScript = $checkTemplate.
   Replace('__COMPARE_FUNCTION_BODY__', $compareFunctionBody).
   Replace('__RELEASE_PAGES_FUNCTION__', ('function Get-PwshProfileReleasePages {' + ${function:global:Get-PwshProfileReleasePages}.ToString() + '}')).
+  Replace('__UPDATE_ATTEMPT_ID__', $updateAttemptId).
   Replace('__STATE_PATH__', $escapedStatePath).
   Replace('__REPOSITORY__', $escapedRepository).
   Replace('__PRERELEASE__', ([bool]$Prerelease).ToString())
@@ -879,21 +951,26 @@ Move-Item -LiteralPath $temporaryPath -Destination $statePath -Force -ErrorActio
     Join-Path $PSHOME 'powershell.exe'
   }
 
+  # Only serialize the claim and launch, never the network request. A competing
+  # shell can finish between our initial read and opening this exclusive handle.
   try {
+    $lock = [IO.File]::Open("$statePath.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+  } catch { return }
+  try {
+    $current = if ([IO.File]::Exists($statePath)) { [IO.File]::ReadAllText($statePath) }
+    if ($current -cne $snapshot) { return }
+    [IO.File]::WriteAllText($statePath, "$pendingJson`n", [Text.UTF8Encoding]::new($false))
     Start-Process -FilePath $executable -ArgumentList @(
       '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encodedCommand
     ) -WindowStyle Hidden -ErrorAction Stop | Out-Null
   } catch {
-    # Do not let a failed launch leave a fresh checkedAt value that suppresses
-    # retries for a day. Only restore our own pending write; another profile
-    # instance may already have replaced it with a completed result.
+    # Restore our own claim on launch failure so another shell can retry.
     try {
       $currentState = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop |
       ConvertFrom-Json -ErrorAction Stop
       if ([string]$currentState.updateAttemptId -eq $updateAttemptId) {
-        if ($state) {
-          $restoredJson = $state | ConvertTo-Json -Depth 3
-          [System.IO.File]::WriteAllText($statePath, "$restoredJson`n", [System.Text.UTF8Encoding]::new($false))
+        if ($null -ne $snapshot) {
+          [IO.File]::WriteAllText($statePath, $snapshot, [Text.UTF8Encoding]::new($false))
         } else {
           Remove-Item -LiteralPath $statePath -Force -ErrorAction Ignore
         }
@@ -901,6 +978,8 @@ Move-Item -LiteralPath $temporaryPath -Destination $statePath -Force -ErrorActio
     } catch {
       # Update checks must never delay or break profile startup.
     }
+  } finally {
+    $lock.Dispose()
   }
 }
 
@@ -911,7 +990,16 @@ Move-Item -LiteralPath $temporaryPath -Destination $statePath -Force -ErrorActio
 $ompThemePath = Join-Path $env:APPDATA 'PwshProfile\themes\quick-term-cloud.omp.json'
 $terminalIconsDeferred = $false
 
-if (Get-Command -Name oh-my-posh -ErrorAction Ignore) {
+# Remove our old subscription even if OMP or the theme has disappeared.
+Get-EventSubscriber -SourceIdentifier PowerShell.OnIdle -ErrorAction Ignore |
+Where-Object { $_.Action.Name -eq 'PwshProfile.PoshResize' } |
+ForEach-Object {
+  Unregister-Event -SubscriptionId $_.SubscriptionId
+  if ($_.Action) { Remove-Job -Job $_.Action -Force -ErrorAction Ignore }
+}
+
+$ompCommand = Get-Command -Name oh-my-posh -ErrorAction Ignore
+if ($ompCommand) {
   if (Test-Path -LiteralPath $ompThemePath -PathType Leaf) {
     function global:Update-PwshProfilePoshTerminalWidth {
       try {
@@ -923,7 +1011,27 @@ if (Get-Command -Name oh-my-posh -ErrorAction Ignore) {
 
     # Seed the value for the first render.
     Update-PwshProfilePoshTerminalWidth
-    oh-my-posh init pwsh --config $ompThemePath | Invoke-Expression
+    $previousPoshModule = (Get-Command prompt -CommandType Function -ErrorAction Ignore).Module
+    # Modification time and size detect theme edits without hashing on every load.
+    $themeFile = [IO.FileInfo]::new($ompThemePath)
+    $ompSignature = "$($ompCommand.Source)|$([IO.File]::GetLastWriteTimeUtc($ompCommand.Source).Ticks)|$ompThemePath|$($themeFile.LastWriteTimeUtc.Ticks)|$($themeFile.Length)"
+    if (-not $previousPoshModule -or $previousPoshModule -ne $global:PwshProfilePoshModule -or
+        $ompSignature -cne $global:PwshProfilePoshSignature) {
+      $ompInit = oh-my-posh init pwsh --config $ompThemePath
+      if ($LASTEXITCODE -ne 0 -or -not $ompInit) {
+        Write-Warning 'Oh My Posh initialization failed. Reload the profile to retry.'
+      } else {
+        # OMP's OnRemove resets key handlers and helper functions by name, so
+        # old instances must be removed before the new one registers them.
+        Get-Module -Name oh-my-posh-core -All | Remove-Module -Force
+        $ompInit | Invoke-Expression
+        $activePoshModule = (Get-Command prompt -CommandType Function -ErrorAction Ignore).Module
+        if ($activePoshModule.Name -eq 'oh-my-posh-core') {
+          $global:PwshProfilePoshModule = $activePoshModule
+          $global:PwshProfilePoshSignature = $ompSignature
+        }
+      }
+    }
 
     function Install-PwshProfilePoshContext {
       param([System.Management.Automation.PSModuleInfo] $Module)
@@ -955,8 +1063,15 @@ if (Get-Command -Name oh-my-posh -ErrorAction Ignore) {
       # OnIdle runs on the PowerShell event loop, not on a background timer.
       # Keep all console editing on that thread and leave typed input alone.
       try {
-        if (-not (Get-Module -Name Terminal-Icons)) {
-          Import-Module -Name Terminal-Icons -ErrorAction SilentlyContinue
+        if (-not $global:PwshProfileIconsAttempted) {
+          $global:PwshProfileIconsAttempted = $true
+          if (-not (Get-Module -Name Terminal-Icons)) {
+            try {
+              Import-Module -Name Terminal-Icons -Global -ErrorAction Stop
+            } catch {
+              Write-Warning "Could not import Terminal-Icons. Reload the profile to retry. $($_.Exception.Message)"
+            }
+          }
         }
 
         $width = $Host.UI.RawUI.WindowSize.Width
@@ -976,14 +1091,8 @@ if (Get-Command -Name oh-my-posh -ErrorAction Ignore) {
       }
     }
 
-    # Reloading the profile replaces only our subscription, not other idle hooks.
-    Get-EventSubscriber -SourceIdentifier PowerShell.OnIdle -ErrorAction Ignore |
-    Where-Object { $_.Action.Name -eq 'PwshProfile.PoshResize' } |
-    ForEach-Object {
-      Unregister-Event -SubscriptionId $_.SubscriptionId
-      if ($_.Action) { Remove-Job -Job $_.Action -Force -ErrorAction Ignore }
-    }
     if (Get-Command PSConsoleHostReadLine -ErrorAction Ignore) {
+      $global:PwshProfileIconsAttempted = $false
       $resizeJob = Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -Action {
         Update-PwshProfilePoshIdleLayout
       }
@@ -1024,6 +1133,7 @@ function global:Invoke-PwshProfileCompletionProcess {
 
     # Argcomplete writes candidates to its temporary file. Drain diagnostic
     # pipes concurrently so a full pipe cannot stall the child until timeout.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     if (-not [System.Threading.Tasks.Task]::WaitAll(
         [System.Threading.Tasks.Task[]]@(
           $process.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
@@ -1033,7 +1143,8 @@ function global:Invoke-PwshProfileCompletionProcess {
       )) {
       return $false
     }
-    if (-not $process.WaitForExit($TimeoutMilliseconds)) { return $false }
+    $remaining = $TimeoutMilliseconds - $timer.ElapsedMilliseconds
+    if ($remaining -lt 0 -or -not $process.WaitForExit([int]$remaining)) { return $false }
     return $process.ExitCode -eq 0
   } catch {
     return $false
@@ -1114,8 +1225,10 @@ if ($PSVersionTable.PSVersion.Major -ge 7 -and
 #
 # Pwsh Profile status display formatting
 
-# Format data is per-process; skip re-registering it on a profile reload.
-if (-not (Get-FormatData -TypeName 'PwshProfile.Status' -ErrorAction Ignore)) {
+# Registered on first status request so that startup does not pay for it.
+function global:Register-PwshProfileStatusFormat {
+  # Format data is per-process; skip re-registering it on a profile reload.
+  if (Get-FormatData -TypeName 'PwshProfile.Status' -ErrorAction Ignore) { return }
   try {
     $statusFormatPath = Join-Path $env:TEMP 'PwshProfile.Status.Format.ps1xml'
     $statusFormatXml = @'
@@ -1183,7 +1296,7 @@ if (-not (Get-FormatData -TypeName 'PwshProfile.Status' -ErrorAction Ignore)) {
 #
 # Optional modules and OTA update check
 
-$profileSettings = Get-PwshProfile -SettingsOnly
+$profileSettings = Get-PwshProfile -Startup
 Import-PwshProfileModules -Settings $profileSettings
 try {
   Start-PwshProfileUpdateCheck `
@@ -1197,4 +1310,5 @@ try {
 
 Remove-Item Function:Import-PwshProfileModules -ErrorAction Ignore
 Remove-Item Function:Start-PwshProfileUpdateCheck -ErrorAction Ignore
-Remove-Variable -Name PwshProfileRepository, PwshProfileStorePath, profileSettings, statusFormatPath, statusFormatXml, terminalIconsDeferred -Scope Script -ErrorAction Ignore
+Remove-Variable -Name ompCommand, ompSignature, ompInit, previousPoshModule, activePoshModule, poshModule, resizeJob, ompThemePath, themeFile -ErrorAction Ignore
+Remove-Variable -Name PwshProfileRepository, PwshProfileStorePath, profileSettings, terminalIconsDeferred -Scope Script -ErrorAction Ignore

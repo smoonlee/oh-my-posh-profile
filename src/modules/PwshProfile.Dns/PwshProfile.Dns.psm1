@@ -45,7 +45,10 @@ function Get-DnsResultViaDig {
 
   $output = & $digCommand.Name @digArguments 2>&1
   if ($LASTEXITCODE -ne 0) {
-    throw "dig could not resolve '$Domain' ($RecordType). $(($output | Out-String).Trim())"
+    $message = "dig could not resolve '$Domain' ($RecordType). $(($output | Out-String).Trim())"
+    # dig uses exit code 9 when no server replied.
+    if ($LASTEXITCODE -eq 9) { throw [TimeoutException]::new($message) }
+    throw $message
   }
   $statusLine = @($output | Where-Object { [string]$_ -match 'status: (\w+)' }) | Select-Object -First 1
   if ($statusLine -and [string]$statusLine -match 'status: (\w+)' -and $Matches[1] -ne 'NOERROR') {
@@ -102,7 +105,9 @@ function Resolve-DnsRecordSet {
   }
   catch {
     if ($_.FullyQualifiedErrorId -like '*DNS_INFO_NO_RECORDS*') { return @() }
-    throw "Unable to resolve '$Domain' ($RecordType). $($_.Exception.Message)"
+    $message = "Unable to resolve '$Domain' ($RecordType). $($_.Exception.Message)"
+    if ($_.FullyQualifiedErrorId -like 'ERROR_TIMEOUT*') { throw [TimeoutException]::new($message) }
+    throw $message
   }
 
   @(
@@ -202,17 +207,22 @@ function Get-DnsResult {
     $allRecordTypes = @('A', 'AAAA', 'CNAME', 'MX', 'NS', 'TXT', 'SOA', 'CAA', 'SRV')
     $foundAnyRecords = $false
     $failedQueries = 0
+    $answeredQueries = 0
     foreach ($type in $allRecordTypes) {
-      $typeRecords = @(
-        try {
-          Resolve-DnsRecordSet -Domain $resolvedDomain -RecordType $type -Server $Server
+      try {
+        $typeRecords = @(Resolve-DnsRecordSet -Domain $resolvedDomain -RecordType $type -Server $Server)
+        $answeredQueries++
+      }
+      catch {
+        $failedQueries++
+        Write-Warning "DNS $type query failed: $($_.Exception.Message)"
+        # Waiting out the same timeout for every type can take over a minute.
+        if (-not $answeredQueries -and $_.Exception -is [TimeoutException]) {
+          Write-Warning 'The resolver did not respond. Skipping the remaining record types.'
+          break
         }
-        catch {
-          $failedQueries++
-          Write-Warning "DNS $type query failed: $($_.Exception.Message)"
-          @()
-        }
-      )
+        continue
+      }
       if ($typeRecords.Count -eq 0) {
         continue
       }

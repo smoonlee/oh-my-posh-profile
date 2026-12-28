@@ -20,15 +20,15 @@ $transaction = [scriptblock]::Create($updater.Substring($start, $end - $start))
 foreach ($scenario in @('write', 'import')) {
   $moduleRoot = Join-Path ([IO.Path]::GetTempPath()) ('rollback-' + [guid]::NewGuid().ToString('N'))
   $null = New-Item -ItemType Directory -Path $moduleRoot
-  $ModuleName = 'PwshProfile.RollbackTest'
-  $installedManifestPath = Join-Path $moduleRoot "$ModuleName.psd1"
-  $modulePath = Join-Path $moduleRoot "$ModuleName.psm1"
-  $manifest = "@{ RootModule = '$ModuleName.psm1'; ModuleVersion = '1.0.0'; FunctionsToExport = @('Get-RollbackTestValue') }"
+  $moduleName = 'PwshProfile.RollbackTest'
+  $installedManifestPath = Join-Path $moduleRoot "$moduleName.psd1"
+  $modulePath = Join-Path $moduleRoot "$moduleName.psm1"
+  $manifest = "@{ RootModule = '$moduleName.psm1'; ModuleVersion = '1.0.0'; FunctionsToExport = @('Get-RollbackTestValue') }"
   [IO.File]::WriteAllText($installedManifestPath, $manifest)
   [IO.File]::WriteAllText($modulePath, "function Get-RollbackTestValue { 'old' }; Export-ModuleMember -Function Get-RollbackTestValue")
   try {
     Import-Module $installedManifestPath -Global -Force
-    $artifactNames = [ordered]@{ added = 'new.ps1xml'; script = "$ModuleName.psm1"; manifest = "$ModuleName.psd1" }
+    $artifactNames = [ordered]@{ added = 'new.ps1xml'; script = "$moduleName.psm1"; manifest = "$moduleName.psd1" }
     $staged = @{}
     foreach ($name in $artifactNames.Keys) {
       $staged[$name] = Join-Path $moduleRoot "$name.stage"
@@ -53,7 +53,7 @@ foreach ($scenario in @('write', 'import')) {
     "PASS: $scenario failure removes new files, restores old files, and reloads previous module."
   }
   finally {
-    Remove-Module $ModuleName -Force -ErrorAction Ignore
+    Remove-Module $moduleName -Force -ErrorAction Ignore
     Get-ChildItem -LiteralPath $moduleRoot -File -Force | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
     Remove-Item -LiteralPath $moduleRoot
   }

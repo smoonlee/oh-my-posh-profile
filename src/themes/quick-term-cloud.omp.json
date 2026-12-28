@@ -115,9 +115,9 @@
             "{{ if ge .Premium.Percent 90 }}#da3633{{ end }}",
             "{{ if ge .Premium.Percent 70 }}#d29922{{ end }}"
           ],
-          "template": "{{ $occupied := printf \"%s%s%s%s%s\" (.Segments.Os.Text | default \"\") (.Segments.Elevated.Text | default \"\") (.Segments.Path.Text | default \"\") (.Segments.Git.Text | default \"\") (.Segments.Executiontime.Text | default \"\") }}{{ $occupied = regexReplaceAll \"<[^>]*>\" $occupied \"\" }}{{ $available := sub (int .Env.POSH_TERMINAL_WIDTH) (add (len (regexFindAll \".\" $occupied -1)) (int .Var.copilotLayoutReserve)) }}{{ $full := printf \" \\uec1e  %s Used: %v%% \" .Premium.Percent.GaugeUsed .Premium.Percent }}{{ $compact := printf \" \\uec1e  %v%% \" .Premium.Percent }}{{ if ge $available (int64 (len (regexFindAll \".\" $full -1))) }}{{ $full }}{{ else if ge $available (int64 (len (regexFindAll \".\" $compact -1))) }}{{ $compact }}{{ end }}",
+          "template": "{{ $occupied := printf \"%s%s%s%s%s\" (.Segments.Os.Text | default \"\") (.Segments.Elevated.Text | default \"\") (.Segments.Path.Text | default \"\") (.Segments.Git.Text | default \"\") (.Segments.Executiontime.Text | default \"\") }}{{ $tags := 0 }}{{ range regexFindAll \"<[^>]*>\" $occupied -1 }}{{ $tags = add $tags (len .) }}{{ end }}{{ $available := sub (int .Env.POSH_TERMINAL_WIDTH) (add (sub (len (regexFindAll \".\" $occupied -1)) $tags) (int .Var.copilotLayoutReserve)) }}{{ $full := printf \" \\uec1e  %s Used: %v%% \" .Premium.Percent.GaugeUsed .Premium.Percent }}{{ $compact := printf \" \\uec1e  %v%% \" .Premium.Percent }}{{ if ge $available (int64 (len (regexFindAll \".\" $full -1))) }}{{ $full }}{{ else }}{{ $compact }}{{ end }}",
           "options": {
-            "http_timeout": 3000
+            "http_timeout": 1500
           },
           "cache": {
             "duration": "1m",
@@ -137,12 +137,6 @@
           }
         }
       ]
-    },
-    {
-      "type": "prompt",
-      "alignment": "left",
-      "newline": true,
-      "segments": []
     },
     {
       "type": "prompt",
@@ -211,9 +205,9 @@
           "style": "plain",
           "foreground": "#d75f00",
           "foreground_templates": [
-            "{{ if .Root }}#da3633{{ end }}"
+            "{{ if or .Root (ne .Code 0) }}#da3633{{ end }}"
           ],
-          "template": "{{ if .Root }}# {{ else }}$ {{ end }}"
+          "template": "{{ if ne .Code 0 }}\u2717 {{ .Code }} {{ end }}{{ if .Root }}# {{ else }}$ {{ end }}"
         }
       ]
     }

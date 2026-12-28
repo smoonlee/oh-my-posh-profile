@@ -1,5 +1,10 @@
 # PwshProfile.AzureImages changelog
 
+## [1.0.2] - 2026-12-28
+
+- Stop stalled Azure CLI queries after 300 seconds per call and clean up the process tree.
+- Load and cache the source or bundled image catalogue on first use instead of at import.
+
 ## [1.0.1] - 2026-11-16
 
 - Normalize lifecycle API responses so a single cycle is handled like an array response.

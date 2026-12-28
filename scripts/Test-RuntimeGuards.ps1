@@ -158,13 +158,28 @@ $profileSettings = @{ EnablePreReleaseUpdate = $false }
 'PASS: update-cache failure does not escape optional startup check.'
 $updateCheck = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-PwshProfileUpdateCheck' }, $true)
 . ([scriptblock]::Create($updateCheck.Extent.Text))
-function global:Compare-PwshProfileSemanticVersion { return 0 }
-function global:Get-PwshProfileReleasePages { return @() }
+$pages = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'global:Get-PwshProfileReleasePages' }, $true)
+. ([scriptblock]::Create($pages.Extent.Text))
+function Invoke-RestMethod {
+  param($Uri, $Headers, $TimeoutSec, $ErrorAction)
+  if ($Uri -match '&page=1$') {
+    ,@(1..100 | ForEach-Object { [pscustomobject]@{ tag_name = "v1.0.$_"; draft = $false; prerelease = $false } })
+  } elseif ($Uri -match '&page=2$') {
+    ,@(
+      [pscustomobject]@{ tag_name = 'v2.0.0'; draft = $false; prerelease = $false }
+      [pscustomobject]@{ tag_name = 'v3.0.0-rc.1'; draft = $false; prerelease = $true }
+      [pscustomobject]@{ tag_name = 'v4.0.0'; draft = $true; prerelease = $false }
+      [pscustomobject]@{ tag_name = 'v5.0.0'; draft = $false; prerelease = $true }
+      [pscustomobject]@{ tag_name = 'PwshProfile.Dns-v1.1.0'; draft = $false; prerelease = $false }
+    )
+  } else { throw 'Unexpected release page.' }
+}
 function Start-Process {
   [CmdletBinding()]
   param([string] $FilePath, [string[]] $ArgumentList, [string] $WindowStyle)
   if ($script:FailProcessStart) { throw 'Synthetic process launch failure' }
   $script:ProcessLaunches++
+  $script:Worker = [scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1])))
 }
 $updateCheckRoot = Join-Path ([System.IO.Path]::GetTempPath()) "PwshProfileLaunchFailure-$([guid]::NewGuid().ToString('n'))"
 try {
@@ -186,8 +201,17 @@ try {
     releaseUrl = 'https://example.invalid/release'
     latestModules = [ordered]@{}
   } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $statePath
+  $before = [IO.File]::ReadAllText($statePath)
+  $heldLock = [IO.File]::Open("$statePath.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+  try {
+    Start-PwshProfileUpdateCheck -StorePath $updateCheckRoot -Repository 'owner/repository' -CurrentVersion '1.0.0'
+    if ($script:ProcessLaunches -or [IO.File]::ReadAllText($statePath) -cne $before) {
+      throw 'A competing shell must not claim the cache while the launch lock is held.'
+    }
+  } finally { $heldLock.Dispose() }
   Start-PwshProfileUpdateCheck -StorePath $updateCheckRoot -Repository 'owner/repository' -CurrentVersion '1.0.0'
   if ($script:ProcessLaunches -ne 1) { throw 'A stale completed check must start a background refresh.' }
+  $expiredWorker = $script:Worker
   Start-PwshProfileUpdateCheck -StorePath $updateCheckRoot -Repository 'owner/repository' -CurrentVersion '1.0.0'
   if ($script:ProcessLaunches -ne 1) { throw 'A fresh pending check must suppress duplicate workers.' }
   $pendingJson = Get-Content -LiteralPath $statePath -Raw
@@ -197,9 +221,30 @@ try {
   [IO.File]::WriteAllText($statePath, $pendingJson)
   Start-PwshProfileUpdateCheck -StorePath $updateCheckRoot -Repository 'owner/repository' -CurrentVersion '1.0.0'
   if ($script:ProcessLaunches -ne 2) { throw 'An abandoned pending check must be retried after its lease expires.' }
+  $replacement = [IO.File]::ReadAllText($statePath)
+  & $expiredWorker
+  if ([IO.File]::ReadAllText($statePath) -cne $replacement) { throw 'An expired worker replaced a newer claim.' }
+  $heldLock = [IO.File]::Open("$statePath.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+  try {
+    & $script:Worker
+    if ([IO.File]::ReadAllText($statePath) -cne $replacement) { throw 'A worker published while another shell held the lock.' }
+  } finally { $heldLock.Dispose() }
+  & $script:Worker
+  $completed = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+  if ($completed.updateAttemptId -or $completed.latestVersion -ne '2.0.0' -or
+    $completed.latestModules.'PwshProfile.Dns'.version -ne '1.1.0') { throw 'The replacement worker failed to publish the latest stable release and module.' }
+  Start-PwshProfileUpdateCheck -StorePath $updateCheckRoot -Repository 'owner/repository' -CurrentVersion '1.0.0' -Prerelease
+  & $script:Worker
+  & $expiredWorker
+  $completed = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+  if ($completed.latestVersion -ne '3.0.0-rc.1' -or $completed.latestModules.'PwshProfile.Dns'.version -ne '1.1.0') {
+    throw 'A stale stable worker must not replace a completed preview check.'
+  }
+  'PASS: launch contention, worker ownership and paginated stable, preview and module discovery.'
 } finally {
   Remove-Item -LiteralPath $updateCheckRoot -Recurse -Force -ErrorAction Ignore
   Remove-Item Function:Start-Process -ErrorAction Ignore
+  Remove-Item Function:Invoke-RestMethod -ErrorAction Ignore
   Remove-Item Function:Start-PwshProfileUpdateCheck -ErrorAction Ignore
   Remove-Item Function:global:Compare-PwshProfileSemanticVersion -ErrorAction Ignore
   Remove-Item Function:global:Get-PwshProfileReleasePages -ErrorAction Ignore

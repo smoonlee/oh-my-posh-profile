@@ -65,6 +65,28 @@ jobs:
           python scripts/Test-WorkflowYaml.py
           if ($LASTEXITCODE -ne 0) { throw 'Workflow YAML validation failed.' }
 
+      - name: Run Pester and benchmark profile reloads
+        run: |
+          Install-PSResource Pester -Version 6.2.0 -Repository PSGallery -TrustRepository -Scope CurrentUser -ErrorAction Stop
+          Import-Module Pester -RequiredVersion 6.2.0 -ErrorAction Stop
+          $env:PWSH_PROFILE_RESULTS = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\profile-results").FullName
+          $config = New-PesterConfiguration
+          $config.Run.Path = '.\tests'
+          $config.Run.PassThru = $true
+          $config.TestResult.Enabled = $true
+          $config.TestResult.OutputFormat = 'NUnitXml'
+          $config.TestResult.OutputPath = "$env:PWSH_PROFILE_RESULTS\pester.xml"
+          $result = Invoke-Pester -Configuration $config
+          if ($result.Result -ne 'Passed' -or -not $result.PassedCount) { throw 'Pester regression failed.' }
+
+      - name: Upload Pester and performance results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: profile-results
+          path: ${{ runner.temp }}/profile-results/
+          retention-days: 14
+
       - name: PowerShell 7 regression tests
         run: |
           $env:PATH = "$(Split-Path $env:FIREDAEMON_OPENSSL_EXE);$env:PATH"

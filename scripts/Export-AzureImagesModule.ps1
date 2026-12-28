@@ -12,7 +12,7 @@ $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromP
 if ($outputPath -in @($source, $catalog)) { throw 'Destination must be a separate staged file.' }
 
 $scriptText = [IO.File]::ReadAllText($source)
-$loader = [regex]'(?m)^\$script:AzureImagesCatalog = Get-Content [^\r\n]+'
+$loader = [regex]'(?m)^(?<indent>[ \t]*)\$script:AzureImagesCatalog = Get-Content [^\r\n]+'
 if ($loader.Matches($scriptText).Count -ne 1) { throw 'Expected exactly one Azure image catalogue loader.' }
 $json = [IO.File]::ReadAllText($catalog).Trim()
 $data = ConvertFrom-Json -InputObject $json
@@ -28,7 +28,7 @@ if ($data.SchemaVersion -ne 1 -or $data.Cloud -ne 'AzureCloud' -or
 # Escape literal quotes so catalogue text cannot terminate the PowerShell string.
 $literal = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($json)
 $assignment = "`$script:AzureImagesCatalog = '$literal' | ConvertFrom-Json -ErrorAction Stop"
-$staged = $loader.Replace($scriptText, [Text.RegularExpressions.MatchEvaluator] { param($match) $assignment })
+$staged = $loader.Replace($scriptText, [Text.RegularExpressions.MatchEvaluator] { param($match) $match.Groups['indent'].Value + $assignment })
 $tokens = $null
 $parseErrors = $null
 $null = [Management.Automation.Language.Parser]::ParseInput($staged, [ref]$tokens, [ref]$parseErrors)
