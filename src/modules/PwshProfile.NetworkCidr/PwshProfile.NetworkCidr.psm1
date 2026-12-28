@@ -301,13 +301,19 @@ function Get-NetworkCidr {
       throw "CIDR '$Cidr' must use IPv4 address/prefix notation, for example 10.20.0.0/24."
     }
 
+    $addressText = $Matches.address
+    $prefixText = $Matches.prefix
+
+    # IPAddress.TryParse also accepts shorthand, octal and hex forms, which
+    # would silently calculate a different network.
+    $octet = '(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
     $address = $null
-    if (-not [System.Net.IPAddress]::TryParse($Matches.address, [ref]$address) -or
-      $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
-      throw "CIDR '$Cidr' does not contain a valid IPv4 address."
+    if ($addressText -notmatch "^(?:$octet\.){3}$octet`$" -or
+      -not [System.Net.IPAddress]::TryParse($addressText, [ref]$address)) {
+      throw "CIDR '$Cidr' does not contain a valid IPv4 address. Use four numbers from 0 to 255 without leading zeros."
     }
 
-    $prefixLength = [int]$Matches.prefix
+    $prefixLength = [int]$prefixText
     if ($prefixLength -lt 0 -or $prefixLength -gt 32) {
       throw "CIDR '$Cidr' has an invalid IPv4 prefix length. Use /0 through /32."
     }

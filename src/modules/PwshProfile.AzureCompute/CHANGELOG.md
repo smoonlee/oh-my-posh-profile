@@ -1,5 +1,9 @@
 # PwshProfile.AzureCompute changelog
 
+## [1.0.1] - 2026-12-28
+
+- Stop stalled Azure CLI size lookups after 300 seconds and clean up the process tree.
+
 ## [1.0.0]
 
 - Default ordinary and priced size results to wrapped tables, with region/OS/currency context above pricing rows.

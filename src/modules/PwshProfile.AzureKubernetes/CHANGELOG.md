@@ -1,5 +1,9 @@
 # PwshProfile.AzureKubernetes changelog
 
+## [1.0.2] - 2026-12-28
+
+- Stop stalled Azure CLI version lookups after 300 seconds and clean up the process tree.
+
 ## [1.0.1] - 2026-11-11
 
 - Validate legacy and current Azure CLI response schemas and Kubernetes version

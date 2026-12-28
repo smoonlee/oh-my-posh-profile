@@ -1,11 +1,18 @@
 function Invoke-TlsCertificateOpenSsl {
-  param([string] $Command, [string[]] $Arguments, [string[]] $InputLines = @())
-  $OutputEncoding = [Text.UTF8Encoding]::new($false)
-  $ErrorActionPreference = 'Continue'
-  $PSNativeCommandUseErrorActionPreference = $false
+  param(
+    [string] $Command,
+    [string[]] $Arguments,
+    [string[]] $InputLines = @(),
+    [ValidateRange(1, 3600)][int] $TimeoutSec = 60
+  )
   $inputText = ($InputLines -join "`n") + "`n"
-  $commandInfo = Microsoft.PowerShell.Core\Get-Command -Name $Command -ErrorAction Stop
+  $commandInfo = Get-Command -Name $Command -ErrorAction Stop | Select-Object -First 1
+  if ($commandInfo.CommandType -eq 'Alias') { $commandInfo = $commandInfo.ResolvedCommand }
   if ($commandInfo.CommandType -ne 'Application') {
+    # User wrapper functions and scripts run in-process, without a deadline.
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
     $output = @($inputText | & $Command @Arguments 2>&1)
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
   }
@@ -24,17 +31,43 @@ function Invoke-TlsCertificateOpenSsl {
     }
     $info.Arguments = $quoted -join ' '
   }
+  $inputBytes = [Text.UTF8Encoding]::new($false).GetBytes($inputText)
+  $timeoutMs = $TimeoutSec * 1000
+  $timeoutMessage = "OpenSSL timed out after $TimeoutSec seconds."
+  $timer = [Diagnostics.Stopwatch]::StartNew()
   $process = [Diagnostics.Process]::Start($info)
   try {
+    # Drain both pipes while writing stdin; all three streams and exit share one deadline.
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
-    $inputBytes = [Text.UTF8Encoding]::new($false).GetBytes($inputText)
-    $process.StandardInput.BaseStream.Write($inputBytes, 0, $inputBytes.Length)
+    $write = $process.StandardInput.BaseStream.WriteAsync($inputBytes, 0, $inputBytes.Length)
+    if (-not $write.Wait([Math]::Max(0, $timeoutMs - [int]$timer.ElapsedMilliseconds))) {
+      throw $timeoutMessage
+    }
     $process.StandardInput.BaseStream.Close()
-    $process.WaitForExit()
+    if (-not $process.WaitForExit([Math]::Max(0, $timeoutMs - [int]$timer.ElapsedMilliseconds)) -or
+        -not [Threading.Tasks.Task]::WaitAll(@($stdout, $stderr), [Math]::Max(0, $timeoutMs - [int]$timer.ElapsedMilliseconds))) {
+      throw $timeoutMessage
+    }
     $text = $stdout.GetAwaiter().GetResult() + "`n" + $stderr.GetAwaiter().GetResult()
     [pscustomobject]@{ ExitCode = $process.ExitCode; Output = @($text -split '\r?\n' | Where-Object { $_ }) }
-  } finally { $process.Dispose() }
+  } finally {
+    try {
+      if (-not $process.HasExited) {
+        if ($PSVersionTable.PSVersion.Major -ge 7) { $process.Kill($true) }
+        else { $process.Kill() }
+        $null = $process.WaitForExit(1000)
+      }
+    } catch {
+      Write-Verbose "OpenSSL cleanup: $($_.Exception.Message)"
+    } finally {
+      # Windows PowerShell's Process.Dispose does not close redirected streams.
+      $process.StandardInput.BaseStream.Dispose()
+      $process.StandardOutput.Dispose()
+      $process.StandardError.Dispose()
+      $process.Dispose()
+    }
+  }
 }
 
 function Get-TlsCertificateFingerprint {
@@ -291,7 +324,9 @@ function Get-TlsCertificateFromFile {
     throw 'OpenSSL was not found. Install FireDaemon.OpenSSL (winget) then run the command again.'
   }
 
-  $arguments = @('x509', '-in', $Path, '-noout', '-subject', '-issuer', '-startdate', '-enddate', '-fingerprint', '-sha256', '-nameopt', 'oneline')
+  # OpenSSL runs in the process directory, not the current PowerShell location.
+  $resolvedPath = (Resolve-Path -LiteralPath $Path).ProviderPath
+  $arguments = @('x509', '-in', $resolvedPath, '-noout', '-subject', '-issuer', '-startdate', '-enddate', '-fingerprint', '-sha256', '-nameopt', 'oneline')
   $commandResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments $arguments
   $output = $commandResult.Output
   if ($commandResult.ExitCode -ne 0) {
@@ -521,22 +556,29 @@ function Split-PfxCertificate {
     $keyPath = $staged[$outputPaths.Key]
     $certPath = $staged[$outputPaths.Certificate]
     $chainPath = $staged[$outputPaths.Chain]
-    $certResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments @('pkcs12', '-in', $resolvedPath, '-clcerts', '-nokeys', '-out', $certPath, '-passin', 'stdin') -InputLines @($plainPassword)
+    $certArguments = @('pkcs12', '-in', $resolvedPath, '-clcerts', '-nokeys', '-out', $certPath, '-passin', 'stdin')
+    $certResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments $certArguments -InputLines @($plainPassword)
+    $legacy = @()
+    if ($certResult.ExitCode -ne 0 -and ($certResult.Output -join ' ') -match '(?i)unsupported') {
+      # Older Windows exports use RC2, which OpenSSL 3 only reads with -legacy.
+      $legacy = @('-legacy')
+      $certResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments ($certArguments + $legacy) -InputLines @($plainPassword)
+    }
     $certOutput = $certResult.Output
     if ($certResult.ExitCode -ne 0) {
       throw "OpenSSL could not extract the certificate from '$resolvedPath'. $(($certOutput | Out-String).Trim())"
     }
 
-    $chainResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments @('pkcs12', '-in', $resolvedPath, '-cacerts', '-nokeys', '-chain', '-out', $chainPath, '-passin', 'stdin') -InputLines @($plainPassword)
+    $chainResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments (@('pkcs12', '-in', $resolvedPath, '-cacerts', '-nokeys', '-chain', '-out', $chainPath, '-passin', 'stdin') + $legacy) -InputLines @($plainPassword)
     $chainOutput = $chainResult.Output
     if ($chainResult.ExitCode -ne 0) {
       throw "OpenSSL could not extract the certificate chain from '$resolvedPath'. $(($chainOutput | Out-String).Trim())"
     }
 
     if ($NoKeyPassword) {
-      $keyResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments @('pkcs12', '-in', $resolvedPath, '-nocerts', '-nodes', '-out', $keyPath, '-passin', 'stdin') -InputLines @($plainPassword)
+      $keyResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments (@('pkcs12', '-in', $resolvedPath, '-nocerts', '-nodes', '-out', $keyPath, '-passin', 'stdin') + $legacy) -InputLines @($plainPassword)
     } else {
-      $keyResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments @('pkcs12', '-in', $resolvedPath, '-nocerts', '-out', $keyPath, '-passin', 'stdin', '-passout', 'stdin') -InputLines @($plainPassword, $plainPassword)
+      $keyResult = Invoke-TlsCertificateOpenSsl -Command $opensslCommand.Name -Arguments (@('pkcs12', '-in', $resolvedPath, '-nocerts', '-out', $keyPath, '-passin', 'stdin', '-passout', 'stdin') + $legacy) -InputLines @($plainPassword, $plainPassword)
     }
     $keyOutput = $keyResult.Output
     if ($keyResult.ExitCode -ne 0) {

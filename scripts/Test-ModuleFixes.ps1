@@ -35,6 +35,40 @@ function New-LoopbackTcpListener {
   }
 }
 try {
+  $tls = Get-Module PwshProfile.TlsCertificate
+  $pidPath = Join-Path $root 'hung-process.pid'
+  $childScript = @'
+[Console]::Out.Write('o' * 131072)
+[Console]::Error.Write('e' * 131072)
+[IO.File]::WriteAllText('{0}', [string]$PID)
+Start-Sleep -Seconds 15
+'@ -f $pidPath.Replace("'", "''")
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    Assert-Throws {
+      & $tls {
+        param($encoded)
+        Invoke-TlsCertificateOpenSsl -Command (Get-Process -Id $PID).Path `
+          -Arguments @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) `
+          -InputLines @('x' * 131072) -TimeoutSec 3
+      } $encoded
+    } '*OpenSSL timed out*'
+    if ($timer.Elapsed.TotalSeconds -gt 8) { throw 'OpenSSL exceeded its timeout budget.' }
+    $childId = [int][IO.File]::ReadAllText($pidPath)
+    if (Get-Process -Id $childId -ErrorAction SilentlyContinue) { throw 'Hung OpenSSL process survived timeout.' }
+  } catch {
+    if (Test-Path -LiteralPath $pidPath) {
+      Stop-Process -Id ([int][IO.File]::ReadAllText($pidPath)) -ErrorAction SilentlyContinue
+    }
+    throw
+  }
+  'PASS: OpenSSL times out and terminates a child that never reads stdin.'
+  Set-Alias -Name PwshProfileTestSsl -Value (Get-Command openssl -CommandType Application | Select-Object -First 1).Source
+  $aliased = & $tls { Invoke-TlsCertificateOpenSsl -Command PwshProfileTestSsl -Arguments 'version' }
+  if ($aliased.ExitCode -ne 0) { throw 'An OpenSSL alias must still resolve.' }
+  Remove-Item Alias:PwshProfileTestSsl
+  'PASS: OpenSSL resolves through a user alias.'
   $cert = New-SelfSignedTlsCertificate test.invalid -DnsName test.invalid -OutputDirectory $root
   $keyHash = (Get-FileHash $cert.PrivateKeyPath).Hash
   Assert-Throws { New-SelfSignedTlsCertificate test.invalid -OutputDirectory $root } '*Use -Force*'
@@ -46,12 +80,11 @@ try {
   $originalPfxHash = (Get-FileHash $pfx.OutputPath).Hash
   $tls = Get-Module PwshProfile.TlsCertificate
   & $tls {
-    function script:Get-Command { param($Name, $ErrorAction) [pscustomobject]@{ Name = 'Invoke-TestFailedPfxWrite' } }
-    function script:Invoke-TestFailedPfxWrite {
-      $destination = $args[([array]::IndexOf($args, '-out') + 1)]
+    function script:Invoke-TlsCertificateOpenSsl {
+      param($Command, $Arguments, $InputLines)
+      $destination = $Arguments[([array]::IndexOf($Arguments, '-out') + 1)]
       [IO.File]::WriteAllText($destination, 'Synthetic partial PFX output')
-      $global:LASTEXITCODE = 1
-      'Synthetic failed PFX write'
+      [pscustomobject]@{ ExitCode = 1; Output = @('Synthetic failed PFX write') }
     }
   }
   try {
@@ -62,6 +95,25 @@ try {
     Import-Module (Join-Path $repo 'src/modules/PwshProfile.TlsCertificate/PwshProfile.TlsCertificate.psd1') -Force
   }
   'PASS: failed forced PFX creation preserves the original destination.'
+  Push-Location -LiteralPath $root
+  try { $relative = Get-TlsCertificate -Path (Join-Path '.' (Split-Path $cert.CertificatePath -Leaf)) }
+  finally { Pop-Location }
+  if ($relative.Thumbprint.Length -ne 64) { throw 'A relative certificate path must resolve from the current location.' }
+  'PASS: relative certificate paths resolve from the PowerShell location.'
+  $legacyPfx = Join-Path $root 'legacy-rc2.pfx'
+  $null = & {
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    & openssl pkcs12 -export -legacy -certpbe PBE-SHA1-RC2-40 -keypbe PBE-SHA1-3DES -macalg sha1 `
+      -inkey $cert.PrivateKeyPath -in $cert.CertificatePath -out $legacyPfx -passout pass:SyntheticRegression42 2>&1
+  }
+  if (Test-Path -LiteralPath $legacyPfx) {
+    $legacySplit = Split-PfxCertificate $legacyPfx -Password $password -NoKeyPassword -WarningAction SilentlyContinue
+    if (-not (Test-CertificateKeyMatch $legacySplit.CertificatePath $legacySplit.PrivateKeyPath).IsMatch) { throw 'Legacy PFX split produced a mismatched key.' }
+    'PASS: RC2-encrypted legacy PFX files can be split.'
+  } else {
+    'SKIP: this OpenSSL build cannot create an RC2 test file.'
+  }
   $split = Split-PfxCertificate $pfx.OutputPath -Password $password
   $splitHash = (Get-FileHash $split.PrivateKeyPath).Hash
   Assert-Throws { Split-PfxCertificate $pfx.OutputPath -Password $password } '*Use -Force*'
@@ -137,7 +189,11 @@ try {
     $info.UseShellExecute = $false; $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
-    foreach ($argument in @('s_server', '-www', '-accept', "127.0.0.1:$port", '-cert', $cert.CertificatePath, '-key', $cert.PrivateKeyPath)) { $info.ArgumentList.Add($argument) }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+      foreach ($argument in @('s_server', '-www', '-accept', "127.0.0.1:$port", '-cert', $cert.CertificatePath, '-key', $cert.PrivateKeyPath)) { $info.ArgumentList.Add($argument) }
+    } else {
+      $info.Arguments = 's_server -www -accept 127.0.0.1:{0} -cert "{1}" -key "{2}"' -f $port, $cert.CertificatePath, $cert.PrivateKeyPath
+    }
     $server = [Diagnostics.Process]::Start($info)
     $server.StandardInput.Close()
     $serverOutputLines = [System.Collections.Generic.List[string]]::new()
@@ -235,6 +291,16 @@ $allOutput = @(try { Get-DnsResult example.invalid -All 3>&1 } catch {
 if (@($allOutput | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -ne 9) { throw 'DNS All silently hid errors' }
 'PASS: CAA fallback preserves selected resolver; All reports query failures.'
 
+& $dns {
+  $script:Attempts = 0
+  function script:Resolve-DnsRecordSet { $script:Attempts++; throw [TimeoutException]::new('Synthetic timeout') }
+}
+try { Get-DnsResult example.invalid -All -WarningAction SilentlyContinue } catch {
+  if ($_.Exception.Message -notlike '*queries failed*') { throw }
+}
+if ((& $dns { $script:Attempts }) -ne 1) { throw 'DNS All must stop after the resolver times out.' }
+'PASS: DNS All stops early on a silent resolver.'
+
 Import-Module (Join-Path $repo 'src/modules/PwshProfile.AzureKubernetes/PwshProfile.AzureKubernetes.psd1') -Force
 $aks = Get-Module PwshProfile.AzureKubernetes
 & $aks {
@@ -281,6 +347,7 @@ foreach ($case in @(
   $generic = & $eol { param($value) Test-EndOfLifeDateIsActive -Value $value -CurrentDate ([datetime]'2026-11-11') } $case.Value
   $image = & $images {
     param($value)
+    $null = Get-AzureImagesCatalog
     $original = $script:AzureImagesCatalog.Lifecycles
     try {
       $script:AzureImagesCatalog.Lifecycles = @([pscustomobject]@{ Product = 'ubuntu'; Cycle = '24.04'; ReleaseDate = '2024-04-25'; Eol = $value })

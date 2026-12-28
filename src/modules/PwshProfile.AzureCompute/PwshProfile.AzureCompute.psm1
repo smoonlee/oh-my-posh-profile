@@ -15,6 +15,73 @@ $script:AzureComputeLocations = @'
 ]
 '@ | ConvertFrom-Json
 
+# Kept local to each Azure module so standalone installations need no shared files.
+function Invoke-AzureCliProcess {
+  param($Command, [string[]] $Arguments, [int] $TimeoutSeconds = 300)
+
+  if ($Command.CommandType -eq 'Alias') { $Command = $Command.ResolvedCommand }
+  if ($Command.CommandType -notin 'Application', 'ExternalScript') {
+    $output = & $Command.Name @Arguments 2>&1
+    return @{ ExitCode = $LASTEXITCODE; Output = $output }
+  }
+
+  $info = [Diagnostics.ProcessStartInfo]::new($Command.Path)
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+  if ($Command.CommandType -eq 'ExternalScript') {
+    $info.FileName = if ($PSVersionTable.PSEdition -eq 'Desktop') { "$PSHOME\powershell.exe" } else { Join-Path $PSHOME 'pwsh' }
+    if ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSEdition -ne 'Desktop') { $info.FileName += '.exe' }
+    $Arguments = @('-NoProfile', '-NonInteractive', '-File', $Command.Path) + $Arguments
+  }
+  $batch = $env:OS -eq 'Windows_NT' -and $Command.Path -match '\.(cmd|bat)$'
+  if ($batch -or -not $info.PSObject.Properties['ArgumentList']) {
+    # Windows PowerShell lacks ArgumentList. Keep batch arguments quoted through cmd.exe.
+    if ($Arguments -match '["\r\n]' -or ($batch -and $Arguments -match '%')) {
+      throw 'Unsupported character in Azure CLI arguments.'
+    }
+    $info.Arguments = ($Arguments | ForEach-Object { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    if ($batch) {
+      $info.FileName = $env:ComSpec
+      $info.Arguments = '/d /v:off /s /c ""{0}" {1}"' -f $Command.Path, $info.Arguments
+    }
+  } else {
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+  }
+
+  $process = [Diagnostics.Process]::Start($info)
+  try {
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $limit = $TimeoutSeconds * 1000
+    # Short waits keep Ctrl+C responsive; one long .NET wait would block it.
+    while (-not ($process.WaitForExit(100) -and [Threading.Tasks.Task]::WaitAll(@($stdout, $stderr), 100))) {
+      if ($clock.ElapsedMilliseconds -ge $limit) {
+        throw [TimeoutException]::new("Azure CLI timed out after $TimeoutSeconds seconds.")
+      }
+    }
+    $output = $stdout.Result
+    if ($process.ExitCode -ne 0) { $output += "`n" + $stderr.Result }
+    return @{ ExitCode = $process.ExitCode; Output = $output }
+  } finally {
+    try {
+      if (-not $process.HasExited) {
+        if ($PSVersionTable.PSVersion.Major -ge 7) { $process.Kill($true) }
+        elseif ($env:OS -ne 'Windows_NT') { $process.Kill() }
+        else {
+          # .NET Framework has no Kill(entireProcessTree) overload.
+          $killer = [Diagnostics.Process]::Start("$env:SystemRoot\System32\taskkill.exe", "/PID $($process.Id) /T /F")
+          try { if (-not $killer.WaitForExit(2000)) { $killer.Kill() } } finally { $killer.Dispose() }
+        }
+        if (-not $process.WaitForExit(1000)) { $process.Kill() }
+      }
+    } catch {
+      if (-not $process.HasExited) { $process.Kill() }
+    } finally { $process.Dispose() }
+  }
+}
+
 function Invoke-AzureComputeCli {
     param([string[]] $Arguments)
 
@@ -25,8 +92,9 @@ function Invoke-AzureComputeCli {
 
     $ErrorActionPreference = 'Continue'
     $PSNativeCommandUseErrorActionPreference = $false
-    $output = & $azCommand @Arguments --output json --only-show-errors 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $response = Invoke-AzureCliProcess $azCommand ($Arguments + @('--output', 'json', '--only-show-errors'))
+    $output = $response.Output
+    if ($response.ExitCode -ne 0) {
         throw "Azure VM size lookup failed. Check az login and your subscription permissions. $(($output | Out-String).Trim())"
     }
 

@@ -1,9 +1,10 @@
 # Copilot prompt layout
 
 The Copilot segment in `src/themes/quick-term-cloud.omp.json` selects the full
-gauge, percentage only, or an empty segment according to the remaining space
-on the first prompt row. It subtracts the rendered OS, elevation, path, Git,
-and execution-time text from `POSH_TERMINAL_WIDTH`. The profile refreshes that
+gauge or the icon and percentage only, according to the remaining space on the
+first prompt row. It subtracts the rendered OS, elevation, path, Git, and
+execution-time text from `POSH_TERMINAL_WIDTH`, ignoring colour markup such as
+the path separators' `<transparent>` tags. The profile refreshes that
 environment variable before each prompt.
 
 The width update is installed in Oh My Posh's module-scoped `Set-PoshContext`
@@ -28,8 +29,9 @@ Aliases used by the calculation are case-sensitive. Keep `Path` and `Git`
 consistent with their references in the Copilot template.
 
 The right block can still move to another row if the path, Git status, timer,
-and clock cannot fit even with Copilot hidden. Existing terminal scrollback
-does not get re-rendered when the window is resized.
+Copilot percentage and clock cannot fit. Copilot stays visible there down to
+its `min_width` of 40 columns. Existing terminal scrollback does not get
+re-rendered when the window is resized.
 
 With PSReadLine loaded, the profile checks the width on `PowerShell.OnIdle`
 (normally after roughly 300 ms without input). When the width changes and the
@@ -38,7 +40,10 @@ time is additional, so this is a near-real-time update, not a continuous animati
 Partially typed commands are left alone; the normal next-prompt refresh remains
 available. Hosts without PSReadLine or working console APIs use that fallback.
 Reloading the profile replaces its resize subscription without removing other
-idle handlers.
+idle handlers. The profile reuses its active Oh My Posh module while the theme
+and executable are unchanged. If the theme disappears, the old resize handler
+is removed. Terminal-Icons loading is attempted once on idle; after repairing
+a missing module, reload the profile to retry.
 
 Run the isolated handler and subscription checks in a fresh process with
 `pwsh -NoProfile -File scripts/Test-PoshResize.ps1`. To verify the visual result,

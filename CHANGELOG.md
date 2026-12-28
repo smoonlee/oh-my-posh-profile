@@ -7,6 +7,50 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Install PSScriptAnalyzer with the default PowerShell Gallery modules.
+- Show a red `✗ <code>` before the prompt character after a command fails.
+
+### Changed
+
+- Wait at most 1.5 seconds for the Copilot quota before rendering the prompt.
+- Remove an empty prompt block from the theme.
+
+## [4.2.0] - 2026-12-28
+
+### Added
+
+- Add `Clear-PwshProfileBackup`, with `-WhatIf`, to remove older installer
+  backups while keeping recent generations.
+- Add Pester coverage for profile reloads, idle imports, memory and handle
+  growth, CIDR boundaries, public IP providers and lifecycle request failures.
+  Windows CI publishes NUnit results and startup/reload measurements.
+
+### Changed
+
+- Read startup opt-ins without building the full status report or reading
+  every module manifest. Load the Azure Images catalogue on first use and the
+  status display format on first status request.
+- Write catalogue and release-preparation files as one unit, restoring earlier
+  files if a later write fails.
+- Process GitHub release pages incrementally within a shared request budget.
+- Bound validation and publication jobs and expand static analysis to tests.
+
+### Fixed
+
+- Stop the Copilot gauge disappearing when there is room for it. Path colour
+  markup was counted as width, hiding it until very wide windows in nested
+  folders. Narrow prompts now always show the icon and percentage.
+- Reuse the active Oh My Posh module across reloads, replace it when the theme
+  changes, and remove stale resize subscriptions even when setup is incomplete.
+- Avoid repeated failed Terminal-Icons imports on idle. Reload to retry.
+- Coordinate background update checks across shells and prevent stale workers
+  from overwriting a newer result.
+- Bound Azure CLI calls to 300 seconds and OpenSSL calls to 60 seconds, clean
+  up stalled processes and share one deadline across completion output and exit.
+  Ctrl+C still cancels a running Azure CLI query.
+
 ## [4.1.0] - 2026-12-26
 
 ### Added

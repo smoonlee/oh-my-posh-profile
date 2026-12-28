@@ -1,6 +1,6 @@
 @{
     RootModule        = 'PwshProfile.AzureCompute.psm1'
-    ModuleVersion     = '1.0.0'
+    ModuleVersion     = '1.0.1'
     GUID              = 'e543219a-c574-49be-81d9-ae25ae5cdb46'
     Author            = 'smoonlee'
     Description       = 'Optional Pwsh Profile module for discovering regional Azure VM sizes, capabilities and subscription restrictions.'
