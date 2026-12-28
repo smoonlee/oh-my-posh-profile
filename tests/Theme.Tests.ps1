@@ -59,7 +59,7 @@ Describe 'Input prompt' {
   ) {
     $theme = "$PSScriptRoot\..\src\themes\quick-term-cloud.omp.json"
     $row = ((oh-my-posh print primary --config $theme --status $Code --plain) -split "`n")[-1]
-    $row | Should -Match "^$([char]0x2717) $Code \$"
+    $row | Should -Match "^$([char]0x2717) $Code (?:#|\$)\s*$"
   }
 
   It 'shows only the prompt character after a successful command' {
