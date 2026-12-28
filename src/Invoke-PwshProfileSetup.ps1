@@ -2055,7 +2055,7 @@ function Compare-PwshProfileSemanticVersion {
 
     [pscustomobject]@{
       Core       = [version]$Matches.core
-      Prerelease = if ($Matches.prerelease) { @($Matches.prerelease -split '\.') } else { @() }
+      Prerelease = @(if ($Matches.prerelease) { $Matches.prerelease -split '\.' })
     }
   }
 
@@ -2367,6 +2367,53 @@ function Install-PwshProfileAtomicFile {
   )
 }
 
+function Get-PwshProfileBundleLayout {
+  param($Paths, [string] $SourceRoot)
+
+  $names = [ordered]@{
+    profile = 'Microsoft.PowerShell_profile.ps1'
+    theme   = 'quick-term-cloud.omp.json'
+    setup   = 'Invoke-PwshProfileSetup.ps1'
+  }
+  $destinations = [ordered]@{
+    profile = Join-Path (Get-CrossPlatformSupportPaths).SourceRoot $names.profile
+    theme   = Join-Path $Paths.Themes $names.theme
+    setup   = Join-Path $Paths.Functions $names.setup
+  }
+  $sources = [ordered]@{}
+  if ($SourceRoot) {
+    $sources.profile = Join-Path $SourceRoot "profile\$($names.profile)"
+    $sources.theme = Join-Path $SourceRoot "themes\$($names.theme)"
+    $sources.setup = Join-Path $SourceRoot $names.setup
+  }
+  foreach ($module in 'PublicIP','NetworkCidr','EndOfLife','AzureKubernetes','AzureImages','AzureCompute','Dns','TlsCertificate') {
+    $prefix = $module.Substring(0, 1).ToLowerInvariant() + $module.Substring(1)
+    $extensions = [ordered]@{ Manifest = 'psd1'; Script = 'psm1' }
+    if ($module -notin 'PublicIP','AzureKubernetes') { $extensions.Format = 'Format.ps1xml' }
+    foreach ($type in $extensions.Keys) {
+      $key = "$prefix$type"
+      $names[$key] = "PwshProfile.$module.$($extensions[$type])"
+      $relative = "PwshProfile.$module\$($names[$key])"
+      $destinations[$key] = Join-Path $Paths.Modules $relative
+      if ($SourceRoot) { $sources[$key] = Join-Path $SourceRoot "modules\$relative" }
+    }
+  }
+  [pscustomobject]@{ Names = $names; Destinations = $destinations; Sources = $sources }
+}
+
+function Test-PwshProfileBundleFiles {
+  param($Files)
+
+  foreach ($key in $Files.Keys) {
+    switch -Wildcard ($key) {
+      'theme'     { $null = Get-Content -LiteralPath $Files[$key] -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+      '*Manifest' { $null = Import-PowerShellDataFile -LiteralPath $Files[$key] -ErrorAction Stop }
+      '*Format'   { $null = [xml](Get-Content -LiteralPath $Files[$key] -Raw -ErrorAction Stop) }
+      default     { Test-PwshProfileScriptFile -Path $Files[$key] -Label $key }
+    }
+  }
+}
+
 function Install-PwshProfileLocalSource {
   [CmdletBinding()]
   param (
@@ -2380,33 +2427,11 @@ function Install-PwshProfileLocalSource {
   Write-PwshProfileHeader -Title "Pwsh Profile $operation" -Subtitle 'Validated Local Working Tree'
 
   $sourceRootPath = [System.IO.Path]::GetFullPath($SourceRoot)
-  $sourcePaths = [ordered]@{
-    profile                 = Join-Path $sourceRootPath 'profile\Microsoft.PowerShell_profile.ps1'
-    theme                   = Join-Path $sourceRootPath 'themes\quick-term-cloud.omp.json'
-    setup                   = Join-Path $sourceRootPath 'Invoke-PwshProfileSetup.ps1'
-    publicIPManifest        = Join-Path $sourceRootPath 'modules\PwshProfile.PublicIP\PwshProfile.PublicIP.psd1'
-    publicIPScript          = Join-Path $sourceRootPath 'modules\PwshProfile.PublicIP\PwshProfile.PublicIP.psm1'
-    networkCidrManifest     = Join-Path $sourceRootPath 'modules\PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.psd1'
-    networkCidrScript       = Join-Path $sourceRootPath 'modules\PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.psm1'
-    networkCidrFormat       = Join-Path $sourceRootPath 'modules\PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.Format.ps1xml'
-    endOfLifeManifest       = Join-Path $sourceRootPath 'modules\PwshProfile.EndOfLife\PwshProfile.EndOfLife.psd1'
-    endOfLifeScript         = Join-Path $sourceRootPath 'modules\PwshProfile.EndOfLife\PwshProfile.EndOfLife.psm1'
-    endOfLifeFormat         = Join-Path $sourceRootPath 'modules\PwshProfile.EndOfLife\PwshProfile.EndOfLife.Format.ps1xml'
-    azureKubernetesManifest = Join-Path $sourceRootPath 'modules\PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psd1'
-    azureKubernetesScript   = Join-Path $sourceRootPath 'modules\PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psm1'
-    azureImagesManifest     = Join-Path $sourceRootPath 'modules\PwshProfile.AzureImages\PwshProfile.AzureImages.psd1'
-    azureImagesScript       = Join-Path $sourceRootPath 'modules\PwshProfile.AzureImages\PwshProfile.AzureImages.psm1'
-    azureImagesFormat       = Join-Path $sourceRootPath 'modules\PwshProfile.AzureImages\PwshProfile.AzureImages.Format.ps1xml'
-    azureComputeManifest    = Join-Path $sourceRootPath 'modules\PwshProfile.AzureCompute\PwshProfile.AzureCompute.psd1'
-    azureComputeScript      = Join-Path $sourceRootPath 'modules\PwshProfile.AzureCompute\PwshProfile.AzureCompute.psm1'
-    azureComputeFormat      = Join-Path $sourceRootPath 'modules\PwshProfile.AzureCompute\PwshProfile.AzureCompute.Format.ps1xml'
-    dnsManifest             = Join-Path $sourceRootPath 'modules\PwshProfile.Dns\PwshProfile.Dns.psd1'
-    dnsScript               = Join-Path $sourceRootPath 'modules\PwshProfile.Dns\PwshProfile.Dns.psm1'
-    dnsFormat               = Join-Path $sourceRootPath 'modules\PwshProfile.Dns\PwshProfile.Dns.Format.ps1xml'
-    tlsCertificateManifest  = Join-Path $sourceRootPath 'modules\PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.psd1'
-    tlsCertificateScript    = Join-Path $sourceRootPath 'modules\PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.psm1'
-    tlsCertificateFormat    = Join-Path $sourceRootPath 'modules\PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.Format.ps1xml'
-  }
+  $paths = Get-PwshProfileLocalStorePaths
+  $layout = Get-PwshProfileBundleLayout -Paths $paths -SourceRoot $sourceRootPath
+  $sourcePaths = $layout.Sources
+  $destinations = $layout.Destinations
+  $artifactNames = $layout.Names
   foreach ($name in $sourcePaths.Keys) {
     if (-not (Test-Path -LiteralPath $sourcePaths[$name] -PathType Leaf)) {
       Write-PwshProfileStatus -Stage $operation -Type Warning -Message "Local source '$name' was not found: $($sourcePaths[$name])"
@@ -2414,38 +2439,10 @@ function Install-PwshProfileLocalSource {
     }
   }
 
-  $paths = Get-PwshProfileLocalStorePaths
   foreach ($folder in @($paths.Root, $paths.Themes, $paths.Functions, $paths.Modules, $paths.Config)) {
     if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
       New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop | Out-Null
     }
-  }
-  $destinations = [ordered]@{
-    profile                 = Join-Path (Get-CrossPlatformSupportPaths).SourceRoot 'Microsoft.PowerShell_profile.ps1'
-    theme                   = Join-Path $paths.Themes 'quick-term-cloud.omp.json'
-    setup                   = Join-Path $paths.Functions 'Invoke-PwshProfileSetup.ps1'
-    publicIPManifest        = Join-Path $paths.Modules 'PwshProfile.PublicIP\PwshProfile.PublicIP.psd1'
-    publicIPScript          = Join-Path $paths.Modules 'PwshProfile.PublicIP\PwshProfile.PublicIP.psm1'
-    networkCidrManifest     = Join-Path $paths.Modules 'PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.psd1'
-    networkCidrScript       = Join-Path $paths.Modules 'PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.psm1'
-    networkCidrFormat       = Join-Path $paths.Modules 'PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.Format.ps1xml'
-    endOfLifeManifest       = Join-Path $paths.Modules 'PwshProfile.EndOfLife\PwshProfile.EndOfLife.psd1'
-    endOfLifeScript         = Join-Path $paths.Modules 'PwshProfile.EndOfLife\PwshProfile.EndOfLife.psm1'
-    endOfLifeFormat         = Join-Path $paths.Modules 'PwshProfile.EndOfLife\PwshProfile.EndOfLife.Format.ps1xml'
-    azureKubernetesManifest = Join-Path $paths.Modules 'PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psd1'
-    azureKubernetesScript   = Join-Path $paths.Modules 'PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psm1'
-    azureImagesManifest     = Join-Path $paths.Modules 'PwshProfile.AzureImages\PwshProfile.AzureImages.psd1'
-    azureImagesScript       = Join-Path $paths.Modules 'PwshProfile.AzureImages\PwshProfile.AzureImages.psm1'
-    azureImagesFormat       = Join-Path $paths.Modules 'PwshProfile.AzureImages\PwshProfile.AzureImages.Format.ps1xml'
-    azureComputeManifest    = Join-Path $paths.Modules 'PwshProfile.AzureCompute\PwshProfile.AzureCompute.psd1'
-    azureComputeScript      = Join-Path $paths.Modules 'PwshProfile.AzureCompute\PwshProfile.AzureCompute.psm1'
-    azureComputeFormat      = Join-Path $paths.Modules 'PwshProfile.AzureCompute\PwshProfile.AzureCompute.Format.ps1xml'
-    dnsManifest             = Join-Path $paths.Modules 'PwshProfile.Dns\PwshProfile.Dns.psd1'
-    dnsScript               = Join-Path $paths.Modules 'PwshProfile.Dns\PwshProfile.Dns.psm1'
-    dnsFormat               = Join-Path $paths.Modules 'PwshProfile.Dns\PwshProfile.Dns.Format.ps1xml'
-    tlsCertificateManifest  = Join-Path $paths.Modules 'PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.psd1'
-    tlsCertificateScript    = Join-Path $paths.Modules 'PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.psm1'
-    tlsCertificateFormat    = Join-Path $paths.Modules 'PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.Format.ps1xml'
   }
 
   Write-PwshProfileStatus -Stage $operation -Type Warning -Message 'Development mode: release metadata and remote asset verification are intentionally bypassed.'
@@ -2453,32 +2450,7 @@ function Install-PwshProfileLocalSource {
   Write-Host ''
 
   try {
-    Test-PwshProfileScriptFile -Path $sourcePaths.profile -Label 'Local profile'
-    Test-PwshProfileScriptFile -Path $sourcePaths.setup -Label 'Local setup script'
-    Test-PwshProfileScriptFile -Path $sourcePaths.publicIPScript -Label 'Local PublicIP module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.publicIPManifest -ErrorAction Stop
-    Test-PwshProfileScriptFile -Path $sourcePaths.networkCidrScript -Label 'Local NetworkCidr module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.networkCidrManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $sourcePaths.networkCidrFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $sourcePaths.endOfLifeScript -Label 'Local EndOfLife module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.endOfLifeManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $sourcePaths.endOfLifeFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $sourcePaths.azureKubernetesScript -Label 'Local AzureKubernetes module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.azureKubernetesManifest -ErrorAction Stop
-    Test-PwshProfileScriptFile -Path $sourcePaths.azureImagesScript -Label 'Local AzureImages module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.azureImagesManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $sourcePaths.azureImagesFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $sourcePaths.azureComputeScript -Label 'Local AzureCompute module'
-    $null = [xml](Get-Content -LiteralPath $sourcePaths.azureComputeFormat -Raw -ErrorAction Stop)
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.azureComputeManifest -ErrorAction Stop
-    Test-PwshProfileScriptFile -Path $sourcePaths.dnsScript -Label 'Local Dns module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.dnsManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $sourcePaths.dnsFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $sourcePaths.tlsCertificateScript -Label 'Local TlsCertificate module'
-    $null = Import-PowerShellDataFile -LiteralPath $sourcePaths.tlsCertificateManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $sourcePaths.tlsCertificateFormat -Raw -ErrorAction Stop)
-    $null = Get-Content -LiteralPath $sourcePaths.theme -Raw -ErrorAction Stop |
-    ConvertFrom-Json -ErrorAction Stop
+    Test-PwshProfileBundleFiles -Files $sourcePaths
     $profileContent = Get-Content -LiteralPath $sourcePaths.profile -Raw -ErrorAction Stop
     if ($profileContent -notmatch "(?m)^\s*\`$script:PwshProfileVersion\s*=\s*'(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)'\s*$") {
       throw 'The local profile does not declare a valid SemVer 2.0 version.'
@@ -2489,33 +2461,6 @@ function Install-PwshProfileLocalSource {
     return $false
   }
 
-  $artifactNames = [ordered]@{
-    profile                 = 'Microsoft.PowerShell_profile.ps1'
-    theme                   = 'quick-term-cloud.omp.json'
-    setup                   = 'Invoke-PwshProfileSetup.ps1'
-    publicIPManifest        = 'PwshProfile.PublicIP.psd1'
-    publicIPScript          = 'PwshProfile.PublicIP.psm1'
-    networkCidrManifest     = 'PwshProfile.NetworkCidr.psd1'
-    networkCidrScript       = 'PwshProfile.NetworkCidr.psm1'
-    networkCidrFormat       = 'PwshProfile.NetworkCidr.Format.ps1xml'
-    endOfLifeManifest       = 'PwshProfile.EndOfLife.psd1'
-    endOfLifeScript         = 'PwshProfile.EndOfLife.psm1'
-    endOfLifeFormat         = 'PwshProfile.EndOfLife.Format.ps1xml'
-    azureKubernetesManifest = 'PwshProfile.AzureKubernetes.psd1'
-    azureKubernetesScript   = 'PwshProfile.AzureKubernetes.psm1'
-    azureImagesManifest     = 'PwshProfile.AzureImages.psd1'
-    azureImagesScript       = 'PwshProfile.AzureImages.psm1'
-    azureImagesFormat       = 'PwshProfile.AzureImages.Format.ps1xml'
-    azureComputeManifest    = 'PwshProfile.AzureCompute.psd1'
-    azureComputeScript      = 'PwshProfile.AzureCompute.psm1'
-    azureComputeFormat      = 'PwshProfile.AzureCompute.Format.ps1xml'
-    dnsManifest             = 'PwshProfile.Dns.psd1'
-    dnsScript               = 'PwshProfile.Dns.psm1'
-    dnsFormat               = 'PwshProfile.Dns.Format.ps1xml'
-    tlsCertificateManifest  = 'PwshProfile.TlsCertificate.psd1'
-    tlsCertificateScript    = 'PwshProfile.TlsCertificate.psm1'
-    tlsCertificateFormat    = 'PwshProfile.TlsCertificate.Format.ps1xml'
-  }
   $artifactHashes = [ordered]@{}
   foreach ($name in $artifactNames.Keys) {
     $artifactHashes[$name] = (Get-FileHash -LiteralPath $sourcePaths[$name] -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -2541,6 +2486,13 @@ function Install-PwshProfileLocalSource {
       $stagedHash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
       if ($stagedHash -ine $artifactHashes[$name]) {
         throw "Local source '$name' changed while it was being staged. Run the command again."
+      }
+      if ($name -eq 'azureImagesScript') {
+        $repoRoot = Split-Path $sourceRootPath -Parent
+        & (Join-Path $repoRoot 'scripts\Export-AzureImagesModule.ps1') -SourcePath $sourcePaths[$name] `
+          -CatalogPath (Join-Path $repoRoot 'AzureImagesCatalog.json') -Destination $stagedPath
+        Test-PwshProfileScriptFile -Path $stagedPath -Label 'Packaged AzureImages module'
+        $artifactHashes[$name] = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
       }
     }
 
@@ -2689,62 +2641,13 @@ function Invoke-PwshProfileUpdateCore {
   Write-PwshProfileHeader -Title "Pwsh Profile $operation" -Subtitle 'Verified GitHub Release Assets'
 
   $paths = Get-PwshProfileLocalStorePaths
+  $layout = Get-PwshProfileBundleLayout -Paths $paths
+  $destinations = $layout.Destinations
+  $artifactNames = $layout.Names
   foreach ($folder in @($paths.Root, $paths.Themes, $paths.Functions, $paths.Modules, $paths.Config)) {
     if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
       New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop | Out-Null
     }
-  }
-  $profilePath = Join-Path (Get-CrossPlatformSupportPaths).SourceRoot 'Microsoft.PowerShell_profile.ps1'
-  $themePath = Join-Path $paths.Themes 'quick-term-cloud.omp.json'
-  $setupPath = Join-Path $paths.Functions 'Invoke-PwshProfileSetup.ps1'
-  $publicIPManifestPath = Join-Path $paths.Modules 'PwshProfile.PublicIP\PwshProfile.PublicIP.psd1'
-  $publicIPScriptPath = Join-Path $paths.Modules 'PwshProfile.PublicIP\PwshProfile.PublicIP.psm1'
-  $networkCidrManifestPath = Join-Path $paths.Modules 'PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.psd1'
-  $networkCidrScriptPath = Join-Path $paths.Modules 'PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.psm1'
-  $networkCidrFormatPath = Join-Path $paths.Modules 'PwshProfile.NetworkCidr\PwshProfile.NetworkCidr.Format.ps1xml'
-  $endOfLifeManifestPath = Join-Path $paths.Modules 'PwshProfile.EndOfLife\PwshProfile.EndOfLife.psd1'
-  $endOfLifeScriptPath = Join-Path $paths.Modules 'PwshProfile.EndOfLife\PwshProfile.EndOfLife.psm1'
-  $endOfLifeFormatPath = Join-Path $paths.Modules 'PwshProfile.EndOfLife\PwshProfile.EndOfLife.Format.ps1xml'
-  $azureKubernetesManifestPath = Join-Path $paths.Modules 'PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psd1'
-  $azureKubernetesScriptPath = Join-Path $paths.Modules 'PwshProfile.AzureKubernetes\PwshProfile.AzureKubernetes.psm1'
-  $azureImagesManifestPath = Join-Path $paths.Modules 'PwshProfile.AzureImages\PwshProfile.AzureImages.psd1'
-  $azureImagesScriptPath = Join-Path $paths.Modules 'PwshProfile.AzureImages\PwshProfile.AzureImages.psm1'
-  $azureImagesFormatPath = Join-Path $paths.Modules 'PwshProfile.AzureImages\PwshProfile.AzureImages.Format.ps1xml'
-  $azureComputeManifestPath = Join-Path $paths.Modules 'PwshProfile.AzureCompute\PwshProfile.AzureCompute.psd1'
-  $azureComputeScriptPath = Join-Path $paths.Modules 'PwshProfile.AzureCompute\PwshProfile.AzureCompute.psm1'
-  $azureComputeFormatPath = Join-Path $paths.Modules 'PwshProfile.AzureCompute\PwshProfile.AzureCompute.Format.ps1xml'
-  $dnsManifestPath = Join-Path $paths.Modules 'PwshProfile.Dns\PwshProfile.Dns.psd1'
-  $dnsScriptPath = Join-Path $paths.Modules 'PwshProfile.Dns\PwshProfile.Dns.psm1'
-  $dnsFormatPath = Join-Path $paths.Modules 'PwshProfile.Dns\PwshProfile.Dns.Format.ps1xml'
-  $tlsCertificateManifestPath = Join-Path $paths.Modules 'PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.psd1'
-  $tlsCertificateScriptPath = Join-Path $paths.Modules 'PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.psm1'
-  $tlsCertificateFormatPath = Join-Path $paths.Modules 'PwshProfile.TlsCertificate\PwshProfile.TlsCertificate.Format.ps1xml'
-  $destinations = [ordered]@{
-    profile                 = $profilePath
-    theme                   = $themePath
-    setup                   = $setupPath
-    publicIPManifest        = $publicIPManifestPath
-    publicIPScript          = $publicIPScriptPath
-    networkCidrManifest     = $networkCidrManifestPath
-    networkCidrScript       = $networkCidrScriptPath
-    networkCidrFormat       = $networkCidrFormatPath
-    endOfLifeManifest       = $endOfLifeManifestPath
-    endOfLifeScript         = $endOfLifeScriptPath
-    endOfLifeFormat         = $endOfLifeFormatPath
-    azureKubernetesManifest = $azureKubernetesManifestPath
-    azureKubernetesScript   = $azureKubernetesScriptPath
-    azureImagesManifest     = $azureImagesManifestPath
-    azureImagesScript       = $azureImagesScriptPath
-    azureImagesFormat       = $azureImagesFormatPath
-    azureComputeManifest    = $azureComputeManifestPath
-    azureComputeScript      = $azureComputeScriptPath
-    azureComputeFormat      = $azureComputeFormatPath
-    dnsManifest             = $dnsManifestPath
-    dnsScript               = $dnsScriptPath
-    dnsFormat               = $dnsFormatPath
-    tlsCertificateManifest  = $tlsCertificateManifestPath
-    tlsCertificateScript    = $tlsCertificateScriptPath
-    tlsCertificateFormat    = $tlsCertificateFormatPath
   }
 
   $installed = $null
@@ -2878,33 +2781,6 @@ function Invoke-PwshProfileUpdateCore {
     return $false
   }
 
-  $artifactNames = [ordered]@{
-    profile                 = 'Microsoft.PowerShell_profile.ps1'
-    theme                   = 'quick-term-cloud.omp.json'
-    setup                   = 'Invoke-PwshProfileSetup.ps1'
-    publicIPManifest        = 'PwshProfile.PublicIP.psd1'
-    publicIPScript          = 'PwshProfile.PublicIP.psm1'
-    networkCidrManifest     = 'PwshProfile.NetworkCidr.psd1'
-    networkCidrScript       = 'PwshProfile.NetworkCidr.psm1'
-    networkCidrFormat       = 'PwshProfile.NetworkCidr.Format.ps1xml'
-    endOfLifeManifest       = 'PwshProfile.EndOfLife.psd1'
-    endOfLifeScript         = 'PwshProfile.EndOfLife.psm1'
-    endOfLifeFormat         = 'PwshProfile.EndOfLife.Format.ps1xml'
-    azureKubernetesManifest = 'PwshProfile.AzureKubernetes.psd1'
-    azureKubernetesScript   = 'PwshProfile.AzureKubernetes.psm1'
-    azureImagesManifest     = 'PwshProfile.AzureImages.psd1'
-    azureImagesScript       = 'PwshProfile.AzureImages.psm1'
-    azureImagesFormat       = 'PwshProfile.AzureImages.Format.ps1xml'
-    azureComputeManifest    = 'PwshProfile.AzureCompute.psd1'
-    azureComputeScript      = 'PwshProfile.AzureCompute.psm1'
-    azureComputeFormat      = 'PwshProfile.AzureCompute.Format.ps1xml'
-    dnsManifest             = 'PwshProfile.Dns.psd1'
-    dnsScript               = 'PwshProfile.Dns.psm1'
-    dnsFormat               = 'PwshProfile.Dns.Format.ps1xml'
-    tlsCertificateManifest  = 'PwshProfile.TlsCertificate.psd1'
-    tlsCertificateScript    = 'PwshProfile.TlsCertificate.psm1'
-    tlsCertificateFormat    = 'PwshProfile.TlsCertificate.Format.ps1xml'
-  }
   foreach ($modulePrefix in @('azureImages', 'azureCompute')) {
     $moduleArtifacts = @($artifactNames.Keys | Where-Object { $_ -like "$modulePrefix*" })
     $publishedArtifacts = @($moduleArtifacts | Where-Object { $remoteManifest.artifacts.PSObject.Properties[$_] })
@@ -2964,36 +2840,7 @@ function Invoke-PwshProfileUpdateCore {
       Write-PwshProfileStatus -Stage 'Verify' -Type Success -Message "$assetName ($actualHash)"
     }
 
-    Test-PwshProfileScriptFile -Path $stagedPaths.profile -Label 'Profile'
-    Test-PwshProfileScriptFile -Path $stagedPaths.setup -Label 'Setup script'
-    Test-PwshProfileScriptFile -Path $stagedPaths.publicIPScript -Label 'PublicIP module'
-    $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.publicIPManifest -ErrorAction Stop
-    Test-PwshProfileScriptFile -Path $stagedPaths.networkCidrScript -Label 'NetworkCidr module'
-    $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.networkCidrManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $stagedPaths.networkCidrFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $stagedPaths.endOfLifeScript -Label 'EndOfLife module'
-    $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.endOfLifeManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $stagedPaths.endOfLifeFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $stagedPaths.azureKubernetesScript -Label 'AzureKubernetes module'
-    $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.azureKubernetesManifest -ErrorAction Stop
-    if ($artifactNames.Contains('azureImagesManifest')) {
-      Test-PwshProfileScriptFile -Path $stagedPaths.azureImagesScript -Label 'AzureImages module'
-      $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.azureImagesManifest -ErrorAction Stop
-      $null = [xml](Get-Content -LiteralPath $stagedPaths.azureImagesFormat -Raw -ErrorAction Stop)
-    }
-    if ($artifactNames.Contains('azureComputeManifest')) {
-      Test-PwshProfileScriptFile -Path $stagedPaths.azureComputeScript -Label 'AzureCompute module'
-      $null = [xml](Get-Content -LiteralPath $stagedPaths.azureComputeFormat -Raw -ErrorAction Stop)
-      $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.azureComputeManifest -ErrorAction Stop
-    }
-    Test-PwshProfileScriptFile -Path $stagedPaths.dnsScript -Label 'Dns module'
-    $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.dnsManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $stagedPaths.dnsFormat -Raw -ErrorAction Stop)
-    Test-PwshProfileScriptFile -Path $stagedPaths.tlsCertificateScript -Label 'TlsCertificate module'
-    $null = Import-PowerShellDataFile -LiteralPath $stagedPaths.tlsCertificateManifest -ErrorAction Stop
-    $null = [xml](Get-Content -LiteralPath $stagedPaths.tlsCertificateFormat -Raw -ErrorAction Stop)
-    $null = Get-Content -LiteralPath $stagedPaths.theme -Raw -ErrorAction Stop |
-    ConvertFrom-Json -ErrorAction Stop
+    Test-PwshProfileBundleFiles -Files $stagedPaths
     $profileContent = Get-Content -LiteralPath $stagedPaths.profile -Raw -ErrorAction Stop
     if ($profileContent -notmatch "(?m)^\s*\`$script:PwshProfileVersion\s*=\s*'$([regex]::Escape($latestVersionText))'\s*$") {
       throw "The downloaded profile does not declare version '$latestVersionText'."
@@ -3085,6 +2932,7 @@ function Invoke-PwshProfileUpdateCore {
       $installedManifest.artifacts[$name] = [ordered]@{
         file   = $artifactNames[$name]
         sha256 = ([string]$remoteManifest.artifacts.$name.sha256).ToLowerInvariant()
+        sourceTag = if ($remoteManifest.artifacts.$name.sourceTag) { $remoteManifest.artifacts.$name.sourceTag } else { $installedManifest.tag }
       }
     }
     $versionJson = $installedManifest | ConvertTo-Json -Depth 8
@@ -3194,6 +3042,8 @@ function Protect-PwshProfileNewerModules {
         throw "Module asset changed while being preserved: $assetKey"
       }
       $ReleaseManifest.artifacts.$assetKey.sha256 = $actualHash.ToLowerInvariant()
+      $sourceTag = if ($baselineEntry.Value.sourceTag) { $baselineEntry.Value.sourceTag } else { "$moduleName-v$localVersion" }
+      $ReleaseManifest.artifacts.$assetKey | Add-Member -NotePropertyName sourceTag -NotePropertyValue $sourceTag -Force
     }
     Write-PwshProfileStatus -Stage 'Module' -Type Current -Message "Preserving $moduleName $localVersion; bundle contains $bundleVersion."
   }
@@ -3349,6 +3199,7 @@ function Invoke-PwshProfileModuleUpdateCore {
     }
     foreach ($name in $artifactNames.Keys) {
       $baselineEntries[$artifactNames[$name]].sha256 = [string]$releaseManifest.artifacts.$name.sha256
+      $baselineEntries[$artifactNames[$name]] | Add-Member -NotePropertyName sourceTag -NotePropertyValue $release.tag_name -Force
     }
     $baselineStage = "$baselinePath.$PID.module-update"
     [IO.File]::WriteAllText($baselineStage, ($baseline | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))

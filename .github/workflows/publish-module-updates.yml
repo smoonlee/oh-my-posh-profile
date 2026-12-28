@@ -12,7 +12,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: publish-pwsh-profile-modules
+  group: publish-pwsh-profile-modules-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
@@ -95,7 +95,11 @@ jobs:
               $source = Join-Path $moduleRoot $entry.Value
               if (-not (Test-Path $source -PathType Leaf)) { throw "$moduleName asset is missing: $($entry.Value)" }
               $destination = Join-Path $stageRoot $entry.Value
-              Copy-Item -LiteralPath $source -Destination $destination
+              if ($moduleName -eq 'PwshProfile.AzureImages' -and $entry.Key -eq 'script') {
+                & ./scripts/Export-AzureImagesModule.ps1 -SourcePath $source -CatalogPath ./AzureImagesCatalog.json -Destination $destination
+              } else {
+                Copy-Item -LiteralPath $source -Destination $destination
+              }
               $releaseAssets[$entry.Key] = [ordered]@{
                 asset = $entry.Value
                 sha256 = (Get-FileHash $destination -Algorithm SHA256).Hash.ToLowerInvariant()

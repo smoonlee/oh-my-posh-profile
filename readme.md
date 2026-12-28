@@ -18,6 +18,7 @@ DNS, lifecycle data, public IP lookups, and TLS certificates.
 - Checks for profile updates without delaying shell startup.
 - Verifies every release asset with SHA-256 before changing local files.
 - Detects local drift and uses backups, atomic replacement, and rollback.
+- Checks installed files offline and previews targeted repairs before writing.
 - Keeps additional PowerShell tools disabled until you opt in.
 
 ## Requirements
@@ -28,13 +29,11 @@ DNS, lifecycle data, public IP lookups, and TLS certificates.
 - Winget for the optional package-installation phase
 - Internet access during installation and update checks
 
-Administrator access is requested only when a system-wide Nerd Font or
-machine-scoped Winget package needs to be installed or updated.
+The installer requests elevation for system-wide Nerd Fonts and machine-scoped
+Winget packages. Creating the profile and module symbolic links also requires
+Windows Developer Mode or an elevated PowerShell session.
 
 ## Install
-
-> [!IMPORTANT]
-> Please execute as Adminsitrator, For NerdFont Installation.
 
 Download the setup script from the latest published release, then run it from
 PowerShell 7:
@@ -109,7 +108,7 @@ The Winget phase installs or upgrades this toolchain:
 ### PowerShell profile
 
 The profile provides Git-aware prompt rendering, Azure/AWS/Kubernetes context,
-command completion, history and PSReadLine configuration, profile management,
+Azure CLI completion, PSReadLine-based prompt resizing, profile management,
 and opt-in utility modules. Prompt width is recalculated before every render, so
 the Copilot usage segment switches between compact and detailed layouts as the
 terminal is resized.
@@ -124,21 +123,35 @@ bundle. Their version and hashes are recorded in
 # Show installed version, update channel, and optional-module status
 Get-PwshProfile
 
+# Inspect bundle and independent module updates separately
+$status = Get-PwshProfile
+$status.BundleUpdateAvailable
+$status.OptionalModules | Where-Object UpdateAvailable
+
 # Show installed and cached release versions
 Get-PwshProfileVersion
 
 # Check for and install available updates
 Update-PwshProfile
 
+# Check tracked files and preview repairs without downloading anything
+Test-PwshProfile | Where-Object Status -NE 'OK'
+Repair-PwshProfile
+
 # Select preview updates
-Set-PwshProfile -EnablePreReleaseUpdate
+Set-PwshProfile -EnablePreReleaseUpdate -PassThru
 
 # Return to stable updates
 Set-PwshProfile -EnableReleaseUpdate
 ```
 
-Stable updates are the default. A lightweight background check runs at most once
-per day and caches its result; it never blocks profile startup. Updates remain
+`Get-PwshProfile` returns one status object. `Set-PwshProfile -PassThru` returns
+the same status after a change. `ModulesAvailableForUpdate` lists only installed
+modules with a newer independent release, not every module in a newer bundle.
+Use `Get-PwshProfile -SettingsOnly` to skip the remote lookup.
+
+Stable updates are the default. A background check normally runs once per day;
+an unfinished check can retry after 15 minutes. Updates remain
 manual and refuse to overwrite locally modified or missing tracked files.
 
 For a one-off preview update without changing the saved channel:
@@ -152,6 +165,10 @@ Update-PwshProfile -Prerelease
 Optional modules are installed with the profile but disabled by default. Enable
 or disable one with `Set-PwshProfile`; changes apply immediately in the current
 session.
+
+If editing `%APPDATA%\PwshProfile\config\settings.json` by hand, use JSON
+booleans (`true` or `false`), not quoted strings. Invalid settings disable all
+opt-ins on startup. Correct the file before using `Set-PwshProfile` again.
 
 | Module | Enable command | Main commands |
 | --- | --- | --- |
@@ -482,6 +499,65 @@ Optional modules may also receive independent releases. Those updates use the
 same manifest verification, drift detection, staging, and rollback protections
 without changing the profile version or unrelated modules.
 
+### Recovering missing or modified files
+
+In 4.1, `Test-PwshProfile` compares each managed file against the SHA-256 hashes
+in `%APPDATA%\PwshProfile\version.json`. It reports `OK`, `Missing`, `Modified`
+or `InvalidBaseline`. This checks local integrity, not whether updates exist.
+Run it in the PowerShell host used to install the profile.
+
+```powershell
+Repair-PwshProfile                         # Preview only
+Repair-PwshProfile -Apply                  # Review the list and type REPAIR
+```
+
+The preview does not download or change files. Applying restores the recorded
+versions, not the latest release. All replacements must match the baseline
+before the first file is replaced. Modified files receive adjacent `.bak`
+copies. The baseline, settings and unrelated files are not replaced. Open a
+new shell after repair. For local installations or an unavailable release,
+put the matching **installed** files in one directory under their original
+filenames and use `Repair-PwshProfile -Apply -SourcePath C:\Recovery`.
+The Azure Images source script alone is not a packaged module.
+
+If an interrupted update left `update-journal.json`, inspect it and recover
+the listed backups before clearing the journal. If the profile cannot load
+or the baseline is missing or invalid, reinstall:
+
+1. Back up your profile and `%APPDATA%\PwshProfile` outside the managed folders.
+2. Download the setup script as shown in
+   [Install](#install) and run `& $setup -RunPhase Profile`. Add `-Prerelease`
+   for the preview bundle. Review any replacement prompt before confirming.
+3. Open a new shell and run `Update-PwshProfile` to reapply independent module
+   updates, since reinstalling can replace newer modules with bundled versions.
+
+> [!WARNING]
+> `-Reset` is not a repair or a profile-only uninstall. It removes both user
+> PowerShell configuration folders, including unrelated user modules, profiles
+> and backups, as well as the managed store and installer state.
+
+### Selective uninstall
+
+To stop loading just one module, use its disable switch, for example
+`Set-PwshProfile -EnableDns:$false`. Leave its tracked files in place.
+
+To remove the managed profile without deleting other PowerShell configuration:
+
+1. Back up both user PowerShell folders and `%APPDATA%\PwshProfile` outside
+   those folders. Close other shells and open `pwsh -NoProfile`.
+2. Inspect the links in the `PowerShell` and `WindowsPowerShell` folders under
+   your Windows Documents directory with `Get-ChildItem -Force | Select-Object
+   Name, LinkType, Target`. Remove **only links** created by setup: the other
+   host's `Microsoft.PowerShell_profile.ps1` and `Modules` links, and the
+   `Microsoft.VSCode_profile.ps1` link in `PowerShell`. Verify each target first.
+   Never recursively delete a module directory or the link target.
+3. Move the managed `Microsoft.PowerShell_profile.ps1` out of the installation
+   host's folder and restore any original profile files from their `.bak`
+   copies. Keep unrelated profiles and user modules.
+4. Move `%APPDATA%\PwshProfile` to your backup location. Start both hosts and
+   verify their profiles before discarding any backups. This does not undo
+   Terminal preferences, installed fonts, Gallery modules or Winget packages.
+
 ## Local development
 
 Clone the repository and install directly from the working tree:
@@ -495,6 +571,10 @@ Set-Location oh-my-posh-profile
 `-LocalSource` trusts the checked-out files and bypasses GitHub Release metadata.
 It still performs syntax, JSON, manifest, version, hash, staging, backup, and
 rollback checks. Use it only for development.
+
+Keep the entire checkout for local setup. Source imports read the root
+`AzureImagesCatalog.json`; local setup and both release workflows embed it
+in the staged Azure Images module so installed copies work offline.
 
 To refresh only locally installed runtime files and their baseline:
 
@@ -521,6 +601,11 @@ automation, TLS/DNS fixes, PowerShell 5.1 compatibility, and a real theme render
 
 Run the PowerShell 7 regression scripts from `scripts/`, or use the same list in
 [`.github/workflows/validate.yml`](.github/workflows/validate.yml).
+
+CI also checks local Markdown links, headings and PowerShell examples against
+the available commands and parameters. Run [Test-Documentation.ps1](scripts/Test-Documentation.ps1)
+from PowerShell 7 for the same check. [Test-StaticAnalysis.ps1](scripts/Test-StaticAnalysis.ps1)
+runs the targeted lint rules with PSScriptAnalyzer 1.24.0.
 
 ## Releases and maintenance
 

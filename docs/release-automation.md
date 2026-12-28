@@ -21,6 +21,12 @@ the Git tag at the merged commit and verifies it. An existing tag must resolve
 to that same commit; retries never move tags. This also handles a missing tag
 when retrying an unpublished draft.
 
+Publication runs are grouped by PR number, so separate merges do not displace
+one another in the pending queue. To retry a failed publication, open the
+original **Publish Pwsh Profile Module Updates** run in Actions and select
+**Re-run failed jobs**. This retains the merge commit and PR file list.
+Do not move an existing tag to resolve a mismatch.
+
 Direct pushes and changes without a `ModuleVersion` bump do not trigger a module
 release. Publication currently requires a PR from this repository merged into
 `main`; fork PRs are excluded by the workflow guard. Module versions use stable
@@ -135,8 +141,12 @@ scheduled runs cannot enable it. Diff review remains required for smaller remova
 and for publisher/offer classification. Entries are sorted and no refresh timestamp
 is written, so identical data does not produce repeated PRs or version bumps.
 
-The script embeds the validated JSON in the module, keeping both bundle and
-independent module releases self-contained without a separate JSON runtime asset.
+`AzureImagesCatalog.json` at the repository root is the only image catalogue.
+The source module reads it directly on import; refreshing it never rewrites the
+AzureImages `.psm1`. Both release workflows and local-source setup run
+`scripts/Export-AzureImagesModule.ps1 -SourcePath <source.psm1> -CatalogPath <catalogue.json> -Destination <staged.psm1>`
+before hashing the staged script. Only the staged copy embeds the snapshot, so
+installed modules remain self-contained and older updaters need no new asset.
 The module's wrapped table view is a declared `.Format.ps1xml` asset, included in
 both the full bundle and independent releases. Install a new full bundle (or use
 local setup) first when upgrading an installation that does not track that file.
@@ -158,8 +168,11 @@ Get-AzureVmImage -Location uksouth -OS Ubuntu -Search 26.04
 ```
 
 After intentionally editing catalogue mappings without a live refresh, use
-`./scripts/Update-AzureImagesCatalog.ps1 -EmbedOnly -PrepareRelease` to validate and
-embed the edited catalogue. Existing entries must still match its mappings.
+`./scripts/Update-AzureImagesCatalog.ps1 -Offline -PrepareRelease` before committing.
+It validates the edited catalogue and compares it with Git `HEAD` to prepare
+the release. Omit `-PrepareRelease` for offline validation and normalization
+without Git. `-EmbedOnly` remains an alias for `-Offline`.
+Existing entries must still match the mappings.
 This mode makes no Azure calls and does not populate missing images.
 It also validates existing lifecycle records without contacting endoflife.date.
 

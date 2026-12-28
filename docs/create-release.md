@@ -122,4 +122,5 @@ The workflow rejects a release when:
 - Do not move or reuse a published tag.
 - Do not delete and recreate a release to replace assets; increment the version.
 - Confirm the workflow succeeded before announcing or installing the release.
-- Prerelease installation requires `Update-PwshProfile -Prerelease`.
+- Use `Update-PwshProfile -Prerelease` once, or select the preview channel with
+  `Set-PwshProfile -EnablePreReleaseUpdate` before running `Update-PwshProfile`.
