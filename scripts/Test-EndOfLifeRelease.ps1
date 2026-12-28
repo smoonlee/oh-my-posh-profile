@@ -185,6 +185,10 @@ foreach ($bundleVersion in @('1.0.1', '1.2.0')) {
   if ((Import-PowerShellDataFile $bundleStage.manifest).ModuleVersion -ne $expectedVersion) { throw 'Bundle would downgrade or incorrectly pin a module.' }
   if ($bundleVersion -eq '1.0.1') {
     foreach ($entry in $artifactFiles.GetEnumerator()) {
+      if ($updatedBaseline.artifacts.($entry.Key).sourceTag -ne "$moduleName-v1.1.0" -or
+        $bundleMetadata.artifacts.($entry.Key).sourceTag -ne "$moduleName-v1.1.0") {
+        throw 'Independent module repair source was lost during update or bundle preservation.'
+      }
       if ((Get-FileHash $bundleStage[$entry.Key]).Hash -ine $bundleMetadata.artifacts.($entry.Key).sha256) { throw 'Preserved bundle hashes disagree with staged files.' }
     }
   }

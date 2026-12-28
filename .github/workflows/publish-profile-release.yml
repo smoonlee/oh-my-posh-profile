@@ -236,7 +236,11 @@ jobs:
 
           foreach ($artifact in $assets.Values) {
             $destination = Join-Path $assetRoot $artifact.asset
-            Copy-Item -LiteralPath $artifact.source -Destination $destination -Force
+            if ($artifact.asset -eq 'PwshProfile.AzureImages.psm1') {
+              & ./scripts/Export-AzureImagesModule.ps1 -SourcePath $artifact.source -CatalogPath ./AzureImagesCatalog.json -Destination $destination
+            } else {
+              Copy-Item -LiteralPath $artifact.source -Destination $destination -Force
+            }
             $artifact.sha256 = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
           }
 

@@ -3,7 +3,7 @@
     PowerShell profile configuration.
 #>
 
-$script:PwshProfileVersion = '4.0.3'
+$script:PwshProfileVersion = '4.1.0'
 $script:PwshProfileRepository = 'smoonlee/oh-my-posh-profile'
 $script:PwshProfileStorePath = Join-Path $env:APPDATA 'PwshProfile'
 $global:PwshProfileVersion = $script:PwshProfileVersion
@@ -91,15 +91,18 @@ function global:Get-PwshProfile {
 
   $storePath = Join-Path $env:APPDATA 'PwshProfile'
   $configPath = Join-Path $storePath 'config\settings.json'
+  $definitions = [ordered]@{
+    PublicIP        = 'Look up public IP address details'
+    NetworkCidr     = 'Subnet / CIDR range calculator'
+    EndOfLife       = 'Product end-of-life and support lookup'
+    AzureKubernetes = 'AKS version and upgrade helper'
+    AzureImages     = 'Azure VM image discovery and Bicep references'
+    AzureCompute    = 'Azure VM sizes and subscription restrictions'
+    Dns             = 'DNS resolution helper'
+    TlsCertificate  = 'TLS certificate inspection and PFX tools'
+  }
+  $settings = @{}
   $enablePreReleaseUpdate = $false
-  $enablePublicIP = $false
-  $enableNetworkCidr = $false
-  $enableEndOfLife = $false
-  $enableAzureKubernetes = $false
-  $enableAzureImages = $false
-  $enableAzureCompute = $false
-  $enableDns = $false
-  $enableTlsCertificate = $false
   if (Test-Path -LiteralPath $configPath -PathType Leaf) {
     try {
       $json = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop
@@ -116,15 +119,8 @@ function global:Get-PwshProfile {
         }
       }
       $enablePreReleaseUpdate = [bool]$settings.enablePreReleaseUpdate
-      $enablePublicIP = [bool]$settings.enablePublicIP
-      $enableNetworkCidr = [bool]$settings.enableNetworkCidr
-      $enableEndOfLife = [bool]$settings.enableEndOfLife
-      $enableAzureKubernetes = [bool]$settings.enableAzureKubernetes
-      $enableAzureImages = [bool]$settings.enableAzureImages
-      $enableAzureCompute = [bool]$settings.enableAzureCompute
-      $enableDns = [bool]$settings.enableDns
-      $enableTlsCertificate = [bool]$settings.enableTlsCertificate
     } catch {
+      $settings = @{}
       Write-Warning "Ignoring invalid Pwsh Profile settings at '$configPath'. $($_.Exception.Message)"
     }
   }
@@ -176,48 +172,6 @@ function global:Get-PwshProfile {
     }
   }
 
-  $optionalModules = @(
-    [pscustomobject]@{
-      Name        = 'PwshProfile.PublicIP'
-      Enabled     = $enablePublicIP
-      Description = 'Look up public IP address details'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.NetworkCidr'
-      Enabled     = $enableNetworkCidr
-      Description = 'Subnet / CIDR range calculator'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.EndOfLife'
-      Enabled     = $enableEndOfLife
-      Description = 'Product end-of-life and support lookup'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.AzureKubernetes'
-      Enabled     = $enableAzureKubernetes
-      Description = 'AKS version and upgrade helper'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.AzureImages'
-      Enabled     = $enableAzureImages
-      Description = 'Azure VM image discovery and Bicep references'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.AzureCompute'
-      Enabled     = $enableAzureCompute
-      Description = 'Azure VM sizes and subscription restrictions'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.Dns'
-      Enabled     = $enableDns
-      Description = 'DNS resolution helper'
-    }
-    [pscustomobject]@{
-      Name        = 'PwshProfile.TlsCertificate'
-      Enabled     = $enableTlsCertificate
-      Description = 'TLS certificate inspection and PFX tools'
-    }
-  )
   $selectedRemoteVersion = if ($enablePreReleaseUpdate) {
     $previewVersion
   } else {
@@ -235,7 +189,12 @@ function global:Get-PwshProfile {
   }
 
   $moduleStatuses = @(
-    foreach ($module in $optionalModules) {
+    foreach ($shortName in $definitions.Keys) {
+      $module = [pscustomobject]@{
+        Name = "PwshProfile.$shortName"
+        Description = $definitions[$shortName]
+        Enabled = [bool]$settings."enable$shortName"
+      }
       $modulePath = Join-Path $storePath "modules\$($module.Name)\$($module.Name).psd1"
       $moduleVersion = $null
       $moduleInstalled = Test-Path -LiteralPath $modulePath -PathType Leaf
@@ -276,6 +235,7 @@ function global:Get-PwshProfile {
 
       [pscustomobject]@{
         PSTypeName          = 'PwshProfile.OptionalModule'
+        ShortName           = $shortName
         Name                = $module.Name
         Description         = $module.Description
         Enabled             = [bool]$module.Enabled
@@ -314,14 +274,6 @@ function global:Get-PwshProfile {
       'Unavailable'
     }
     EnablePreReleaseUpdate    = $enablePreReleaseUpdate
-    EnablePublicIP            = $enablePublicIP
-    EnableNetworkCidr         = $enableNetworkCidr
-    EnableEndOfLife           = $enableEndOfLife
-    EnableAzureKubernetes     = $enableAzureKubernetes
-    EnableAzureImages         = $enableAzureImages
-    EnableAzureCompute        = $enableAzureCompute
-    EnableDns                 = $enableDns
-    EnableTlsCertificate      = $enableTlsCertificate
     UpdateChannel             = if ($enablePreReleaseUpdate) { 'prerelease' } else { 'stable' }
     OptionalModules           = $moduleStatuses
     EnabledModules            = @($moduleStatuses | Where-Object Enabled | Select-Object -ExpandProperty Name)
@@ -330,6 +282,9 @@ function global:Get-PwshProfile {
     ConfigPath                = $configPath
   }
 
+  foreach ($module in $moduleStatuses) {
+    $result.PSObject.Properties.Add([psnoteproperty]::new("Enable$($module.ShortName)", $module.Enabled))
+  }
   $result
 }
 
@@ -369,67 +324,23 @@ function global:Set-PwshProfile {
     [switch] $PassThru
   )
 
-  if (-not $PSBoundParameters.ContainsKey('EnableReleaseUpdate') -and
-    -not $PSBoundParameters.ContainsKey('EnablePreReleaseUpdate') -and
-    -not $PSBoundParameters.ContainsKey('EnablePublicIP') -and
-    -not $PSBoundParameters.ContainsKey('EnableNetworkCidr') -and
-    -not $PSBoundParameters.ContainsKey('EnableEndOfLife') -and
-    -not $PSBoundParameters.ContainsKey('EnableAzureKubernetes') -and
-    -not $PSBoundParameters.ContainsKey('EnableAzureImages') -and
-    -not $PSBoundParameters.ContainsKey('EnableAzureCompute') -and
-    -not $PSBoundParameters.ContainsKey('EnableDns') -and
-    -not $PSBoundParameters.ContainsKey('EnableTlsCertificate')) {
+  if ($PSCmdlet.ParameterSetName -eq 'Status') {
     return Get-PwshProfile
   }
 
   $current = Get-PwshProfile -SettingsOnly -WarningAction Stop
   $usePrerelease = [bool]$current.EnablePreReleaseUpdate
-  $usePublicIP = [bool]$current.EnablePublicIP
-  $useNetworkCidr = [bool]$current.EnableNetworkCidr
-  $useEndOfLife = [bool]$current.EnableEndOfLife
-  $useAzureKubernetes = [bool]$current.EnableAzureKubernetes
-  $useAzureImages = [bool]$current.EnableAzureImages
-  $useAzureCompute = [bool]$current.EnableAzureCompute
-  $useDns = [bool]$current.EnableDns
-  $useTlsCertificate = [bool]$current.EnableTlsCertificate
   $changedModuleName = $null
-  $changedModuleEnabled = $false
-  if ($PSBoundParameters.ContainsKey('EnableReleaseUpdate')) {
-    $usePrerelease = $false
-  } elseif ($PSBoundParameters.ContainsKey('EnablePreReleaseUpdate')) {
-    $usePrerelease = [bool]$EnablePreReleaseUpdate
-  } elseif ($PSBoundParameters.ContainsKey('EnablePublicIP')) {
-    $usePublicIP = [bool]$EnablePublicIP
-    $changedModuleName = 'PwshProfile.PublicIP'
-    $changedModuleEnabled = $usePublicIP
-  } elseif ($PSBoundParameters.ContainsKey('EnableNetworkCidr')) {
-    $useNetworkCidr = [bool]$EnableNetworkCidr
-    $changedModuleName = 'PwshProfile.NetworkCidr'
-    $changedModuleEnabled = $useNetworkCidr
-  } elseif ($PSBoundParameters.ContainsKey('EnableEndOfLife')) {
-    $useEndOfLife = [bool]$EnableEndOfLife
-    $changedModuleName = 'PwshProfile.EndOfLife'
-    $changedModuleEnabled = $useEndOfLife
-  } elseif ($PSBoundParameters.ContainsKey('EnableAzureKubernetes')) {
-    $useAzureKubernetes = [bool]$EnableAzureKubernetes
-    $changedModuleName = 'PwshProfile.AzureKubernetes'
-    $changedModuleEnabled = $useAzureKubernetes
-  } elseif ($PSBoundParameters.ContainsKey('EnableAzureImages')) {
-    $useAzureImages = [bool]$EnableAzureImages
-    $changedModuleName = 'PwshProfile.AzureImages'
-    $changedModuleEnabled = $useAzureImages
-  } elseif ($PSBoundParameters.ContainsKey('EnableAzureCompute')) {
-    $useAzureCompute = [bool]$EnableAzureCompute
-    $changedModuleName = 'PwshProfile.AzureCompute'
-    $changedModuleEnabled = $useAzureCompute
-  } elseif ($PSBoundParameters.ContainsKey('EnableDns')) {
-    $useDns = [bool]$EnableDns
-    $changedModuleName = 'PwshProfile.Dns'
-    $changedModuleEnabled = $useDns
-  } else {
-    $useTlsCertificate = [bool]$EnableTlsCertificate
-    $changedModuleName = 'PwshProfile.TlsCertificate'
-    $changedModuleEnabled = $useTlsCertificate
+  switch ($PSCmdlet.ParameterSetName) {
+    'Stable' { $usePrerelease = $false }
+    'Preview' { $usePrerelease = [bool]$EnablePreReleaseUpdate }
+    default {
+      $changedModuleName = "PwshProfile.$($PSCmdlet.ParameterSetName)"
+      $changedModuleEnabled = [bool]$PSBoundParameters["Enable$($PSCmdlet.ParameterSetName)"]
+      if ($changedModuleName -notin $current.OptionalModules.Name) {
+        throw "Unknown optional module: $changedModuleName"
+      }
+    }
   }
   $configPath = $current.ConfigPath
   $configDirectory = Split-Path -Path $configPath -Parent
@@ -440,15 +351,11 @@ function global:Set-PwshProfile {
   $settings = [ordered]@{
     schemaVersion          = 4
     enablePreReleaseUpdate = $usePrerelease
-    enablePublicIP         = $usePublicIP
-    enableNetworkCidr      = $useNetworkCidr
-    enableEndOfLife        = $useEndOfLife
-    enableAzureKubernetes  = $useAzureKubernetes
-    enableAzureImages      = $useAzureImages
-    enableAzureCompute     = $useAzureCompute
-    enableDns              = $useDns
-    enableTlsCertificate   = $useTlsCertificate
     updatedAt              = [DateTimeOffset]::UtcNow.ToString('o')
+  }
+  foreach ($module in $current.OptionalModules) {
+    $key = "enable$($module.ShortName)"
+    $settings[$key] = if ($module.Name -eq $changedModuleName) { $changedModuleEnabled } else { $module.Enabled }
   }
   $temporaryPath = "$configPath.$PID.tmp"
   $backupPath = "$configPath.$PID.bak"
@@ -476,8 +383,7 @@ function global:Set-PwshProfile {
     Remove-Item -LiteralPath $temporaryPath, $backupPath -Force -ErrorAction Ignore
   }
 
-  if ($PSBoundParameters.ContainsKey('EnableReleaseUpdate') -or
-    $PSBoundParameters.ContainsKey('EnablePreReleaseUpdate')) {
+  if (-not $changedModuleName) {
     # Force the newly selected channel to be checked on the next profile load.
     Remove-Item -LiteralPath (Join-Path $env:APPDATA 'PwshProfile\update-state.json') `
       -Force -ErrorAction Ignore
@@ -486,9 +392,9 @@ function global:Set-PwshProfile {
   } else {
     $moduleDisplayName = $changedModuleName -replace '^PwshProfile\.', ''
     if ($changedModuleEnabled) {
-      $modulePath = Join-Path $env:APPDATA "PwshProfile\modules\$changedModuleName\$changedModuleName.psd1"
+      $modulePath = ($current.OptionalModules | Where-Object Name -EQ $changedModuleName).Path
       if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
-        Write-Warning "The enabled $changedModuleName module was not found: $modulePath. Back up local edits, then run Invoke-PwshProfileSetup.ps1 -RunPhase Profile to reinstall the bundle."
+        Write-Warning "The enabled $changedModuleName module was not found: $modulePath. Run Repair-PwshProfile to preview recovery."
       } else {
         try {
           Import-Module -Name $modulePath -Global -Force -ErrorAction Stop
@@ -546,6 +452,170 @@ function global:Get-PwshProfileVersion {
   }
 }
 
+function global:Test-PwshProfile {
+  [CmdletBinding()]
+  param ()
+
+  $root = Join-Path $env:APPDATA 'PwshProfile'
+  $baselinePath = Join-Path $root 'version.json'
+  if (-not (Test-Path -LiteralPath $baselinePath -PathType Leaf)) {
+    throw "No installation baseline at '$baselinePath'. Run the Profile setup phase."
+  }
+  $baseline = Get-Content -LiteralPath $baselinePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+  if ($baseline.schemaVersion -ne 2 -or -not $baseline.artifacts -or
+    $baseline.repository -ne 'smoonlee/oh-my-posh-profile' -or -not $baseline.version) {
+    throw "Invalid installation baseline at '$baselinePath'. Run the Profile setup phase."
+  }
+  if (Test-Path -LiteralPath (Join-Path $root 'update-journal.json')) {
+    Write-Warning 'An interrupted update requires manual recovery before repair.'
+  }
+  $paths = [ordered]@{
+    profile = Join-Path (Split-Path $PROFILE.CurrentUserCurrentHost -Parent) 'Microsoft.PowerShell_profile.ps1'
+    theme   = Join-Path $root 'themes\quick-term-cloud.omp.json'
+    setup   = Join-Path $root 'functions\Invoke-PwshProfileSetup.ps1'
+  }
+  foreach ($module in (Get-PwshProfile -SettingsOnly).OptionalModules) {
+    $prefix = $module.ShortName.Substring(0, 1).ToLowerInvariant() + $module.ShortName.Substring(1)
+    $paths["${prefix}Manifest"] = $module.Path
+    $paths["${prefix}Script"] = [IO.Path]::ChangeExtension($module.Path, 'psm1')
+    if ($module.ShortName -notin 'PublicIP','AzureKubernetes') {
+      $paths["${prefix}Format"] = [IO.Path]::ChangeExtension($module.Path, 'Format.ps1xml')
+    }
+  }
+  foreach ($key in $paths.Keys) {
+    $path = $paths[$key]
+    $entry = $baseline.artifacts.$key
+    $actual = $null
+    $status = if ($entry.file -ne [IO.Path]::GetFileName($path) -or $entry.sha256 -notmatch '^[a-f0-9]{64}$') {
+      'InvalidBaseline'
+    } elseif (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop)) {
+      'Missing'
+    } else {
+      $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+      if ($actual -eq $entry.sha256) { 'OK' } else { 'Modified' }
+    }
+    [pscustomobject]@{
+      Artifact = $key
+      Status = $status
+      Path = $path
+      ExpectedHash = $entry.sha256
+      ActualHash = $actual
+      SourceTag = if ($entry.sourceTag) { $entry.sourceTag } else { $baseline.tag }
+    }
+  }
+}
+
+function global:Repair-PwshProfile {
+  [CmdletBinding()]
+  param (
+    [switch] $Apply,
+    [string] $SourcePath
+  )
+
+  $root = Join-Path $env:APPDATA 'PwshProfile'
+  $plan = @(Test-PwshProfile | Where-Object Status -NE 'OK')
+  if (-not $Apply -or -not $plan.Count) { return $plan }
+  if ($plan.Status -contains 'InvalidBaseline') {
+    throw 'Repair requires a complete baseline. Reinstall with the Profile setup phase.'
+  }
+  if (Test-Path -LiteralPath (Join-Path $root 'update-journal.json')) {
+    throw 'Resolve the interrupted update before repairing files.'
+  }
+  foreach ($item in $plan) {
+    if (-not $SourcePath -and $item.SourceTag -notmatch '^(?:PwshProfile\.[A-Za-z0-9]+-)?v[0-9]+\.[0-9]+\.[0-9]+[-+A-Za-z0-9.]*$') {
+      throw "No release source for $($item.Artifact). Supply -SourcePath with matching backup files."
+    }
+    Write-Host "$($item.Status): $($item.Path)"
+  }
+  if ((Read-Host 'Type REPAIR to restore these files and back up modified copies') -cne 'REPAIR') {
+    Write-Warning 'Repair cancelled. No files changed.'
+    return
+  }
+
+  if ($SourcePath) { $SourcePath = (Resolve-Path -LiteralPath $SourcePath -ErrorAction Stop).ProviderPath }
+  $lockPath = Join-Path $root 'update.lock'
+  foreach ($directory in @($root, (Join-Path $root 'modules'))) {
+    if ((Test-Path -LiteralPath $directory) -and (Get-Item -LiteralPath $directory -Force -ErrorAction Stop).LinkType) {
+      throw "Repair will not write through a linked directory: $directory"
+    }
+  }
+  $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+  $staged = @{}
+  $restored = [Collections.Generic.List[object]]::new()
+  $id = [guid]::NewGuid().ToString('N')
+  try {
+    if (Test-Path -LiteralPath (Join-Path $root 'update-journal.json')) { throw 'An interrupted update blocks repair.' }
+    $current = @(Test-PwshProfile | Where-Object Status -NE 'OK')
+    if (($plan | ConvertTo-Json -Compress) -cne ($current | ConvertTo-Json -Compress)) {
+      throw 'Installation changed during confirmation. Preview repair again.'
+    }
+    foreach ($item in $plan) {
+      $path = $item.Path
+      $parent = Split-Path $path -Parent
+      if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        $null = [IO.Directory]::CreateDirectory($parent)
+      }
+      if ((Get-Item -LiteralPath $parent -Force -ErrorAction Stop).LinkType -or
+        ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path -Force -ErrorAction Stop).LinkType)) {
+        throw "Repair will not replace a linked file or directory: $path. Run from the original installation host."
+      }
+      $file = [IO.Path]::GetFileName($path)
+      $temp = "$path.$id.tmp"
+      $staged[$path] = $temp
+      if ($SourcePath) {
+        [IO.File]::Copy((Join-Path $SourcePath $file), $temp)
+      } else {
+        $tag = [uri]::EscapeDataString($item.SourceTag)
+        $uri = "https://github.com/smoonlee/oh-my-posh-profile/releases/download/$tag/$file"
+        Invoke-WebRequest -Uri $uri -OutFile $temp -UseBasicParsing -ErrorAction Stop
+      }
+      if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256 -ErrorAction Stop).Hash -ne $item.ExpectedHash) {
+        throw "Repair source does not match the installed baseline: $file"
+      }
+    }
+    foreach ($item in $plan) {
+      $path = $item.Path
+      if ($item.Status -eq 'Missing') {
+        [IO.File]::Move($staged[$path], $path)
+      } else {
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $item.ActualHash) {
+          throw "File changed during repair: $path"
+        }
+        [IO.File]::Replace($staged[$path], $path, "$path.$id.bak")
+      }
+      $restored.Add($item)
+    }
+    $verified = @(Test-PwshProfile | Where-Object Artifact -In $plan.Artifact)
+    if ($verified.Count -ne $plan.Count -or @($verified | Where-Object Status -NE 'OK').Count) {
+      throw 'Repaired files failed final verification.'
+    }
+    $verified
+  } catch {
+    $failure = $_
+    $rollbackErrors = @()
+    foreach ($item in $restored) {
+      $path = $item.Path
+      try {
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $item.ExpectedHash) {
+          throw "File changed after replacement: $path"
+        }
+        if ($item.Status -eq 'Missing') {
+          [IO.File]::Delete($path)
+        } else {
+          [IO.File]::Replace("$path.$id.bak", $path, $staged[$path])
+        }
+      } catch { $rollbackErrors += "$path : $($_.Exception.Message)" }
+    }
+    if ($rollbackErrors.Count) {
+      throw "Repair failed: $failure. Rollback incomplete: $($rollbackErrors -join '; '). Check *.$id.bak backups."
+    }
+    throw $failure
+  } finally {
+    $lock.Dispose()
+    foreach ($temp in $staged.Values) { Remove-Item -LiteralPath $temp -Force -ErrorAction Ignore }
+  }
+}
+
 function global:Update-PwshProfile {
   [CmdletBinding()]
   param (
@@ -554,7 +624,7 @@ function global:Update-PwshProfile {
 
   $setupPath = Join-Path $env:APPDATA 'PwshProfile\functions\Invoke-PwshProfileSetup.ps1'
   if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
-    Write-Warning "The local profile updater was not found. Run Invoke-PwshProfileSetup.ps1 -RunPhase Profile once to install it."
+    Write-Warning "The local profile updater was not found. Run Repair-PwshProfile to preview recovery."
     return
   }
 
@@ -573,41 +643,7 @@ function Import-PwshProfileModules {
     [object] $Settings
   )
 
-  $optionalModules = @(
-    [pscustomobject]@{
-      Name    = 'PwshProfile.PublicIP'
-      Enabled = [bool]$Settings.EnablePublicIP
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.NetworkCidr'
-      Enabled = [bool]$Settings.EnableNetworkCidr
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.EndOfLife'
-      Enabled = [bool]$Settings.EnableEndOfLife
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.AzureKubernetes'
-      Enabled = [bool]$Settings.EnableAzureKubernetes
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.AzureImages'
-      Enabled = [bool]$Settings.EnableAzureImages
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.AzureCompute'
-      Enabled = [bool]$Settings.EnableAzureCompute
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.Dns'
-      Enabled = [bool]$Settings.EnableDns
-    }
-    [pscustomobject]@{
-      Name    = 'PwshProfile.TlsCertificate'
-      Enabled = [bool]$Settings.EnableTlsCertificate
-    }
-  )
-  foreach ($module in $optionalModules) {
+  foreach ($module in $Settings.OptionalModules) {
     if (-not $module.Enabled) {
       Remove-Module -Name $module.Name -Force -ErrorAction Ignore
       continue
@@ -616,9 +652,9 @@ function Import-PwshProfileModules {
     # Already loaded on a profile reload; skip the redundant reimport cost.
     if (Get-Module -Name $module.Name) { continue }
 
-    $modulePath = Join-Path $script:PwshProfileStorePath "modules\$($module.Name)\$($module.Name).psd1"
+    $modulePath = $module.Path
     if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
-      Write-Warning "The enabled $($module.Name) module was not found: $modulePath. Back up local edits, then run Invoke-PwshProfileSetup.ps1 -RunPhase Profile to reinstall the bundle."
+      Write-Warning "The enabled $($module.Name) module was not found: $modulePath. Run Repair-PwshProfile to preview recovery."
       continue
     }
 

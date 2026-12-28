@@ -18,6 +18,7 @@ DNS, lifecycle data, public IP lookups, and TLS certificates.
 - Checks for profile updates without delaying shell startup.
 - Verifies every release asset with SHA-256 before changing local files.
 - Detects local drift and uses backups, atomic replacement, and rollback.
+- Checks installed files offline and previews targeted repairs before writing.
 - Keeps additional PowerShell tools disabled until you opt in.
 
 ## Requirements
@@ -132,6 +133,10 @@ Get-PwshProfileVersion
 
 # Check for and install available updates
 Update-PwshProfile
+
+# Check tracked files and preview repairs without downloading anything
+Test-PwshProfile | Where-Object Status -NE 'OK'
+Repair-PwshProfile
 
 # Select preview updates
 Set-PwshProfile -EnablePreReleaseUpdate -PassThru
@@ -496,10 +501,31 @@ without changing the profile version or unrelated modules.
 
 ### Recovering missing or modified files
 
+In 4.1, `Test-PwshProfile` compares each managed file against the SHA-256 hashes
+in `%APPDATA%\PwshProfile\version.json`. It reports `OK`, `Missing`, `Modified`
+or `InvalidBaseline`. This checks local integrity, not whether updates exist.
+Run it in the PowerShell host used to install the profile.
+
+```powershell
+Repair-PwshProfile                         # Preview only
+Repair-PwshProfile -Apply                  # Review the list and type REPAIR
+```
+
+The preview does not download or change files. Applying restores the recorded
+versions, not the latest release. All replacements must match the baseline
+before the first file is replaced. Modified files receive adjacent `.bak`
+copies. The baseline, settings and unrelated files are not replaced. Open a
+new shell after repair. For local installations or an unavailable release,
+put the matching **installed** files in one directory under their original
+filenames and use `Repair-PwshProfile -Apply -SourcePath C:\Recovery`.
+The Azure Images source script alone is not a packaged module.
+
+If an interrupted update left `update-journal.json`, inspect it and recover
+the listed backups before clearing the journal. If the profile cannot load
+or the baseline is missing or invalid, reinstall:
+
 1. Back up your profile and `%APPDATA%\PwshProfile` outside the managed folders.
-   To keep the existing baseline, restore the affected files from a matching
-   backup and retry `Update-PwshProfile`.
-2. To deliberately reinstall instead, download the setup script as shown in
+2. Download the setup script as shown in
    [Install](#install) and run `& $setup -RunPhase Profile`. Add `-Prerelease`
    for the preview bundle. Review any replacement prompt before confirming.
 3. Open a new shell and run `Update-PwshProfile` to reapply independent module
@@ -509,6 +535,28 @@ without changing the profile version or unrelated modules.
 > `-Reset` is not a repair or a profile-only uninstall. It removes both user
 > PowerShell configuration folders, including unrelated user modules, profiles
 > and backups, as well as the managed store and installer state.
+
+### Selective uninstall
+
+To stop loading just one module, use its disable switch, for example
+`Set-PwshProfile -EnableDns:$false`. Leave its tracked files in place.
+
+To remove the managed profile without deleting other PowerShell configuration:
+
+1. Back up both user PowerShell folders and `%APPDATA%\PwshProfile` outside
+   those folders. Close other shells and open `pwsh -NoProfile`.
+2. Inspect the links in the `PowerShell` and `WindowsPowerShell` folders under
+   your Windows Documents directory with `Get-ChildItem -Force | Select-Object
+   Name, LinkType, Target`. Remove **only links** created by setup: the other
+   host's `Microsoft.PowerShell_profile.ps1` and `Modules` links, and the
+   `Microsoft.VSCode_profile.ps1` link in `PowerShell`. Verify each target first.
+   Never recursively delete a module directory or the link target.
+3. Move the managed `Microsoft.PowerShell_profile.ps1` out of the installation
+   host's folder and restore any original profile files from their `.bak`
+   copies. Keep unrelated profiles and user modules.
+4. Move `%APPDATA%\PwshProfile` to your backup location. Start both hosts and
+   verify their profiles before discarding any backups. This does not undo
+   Terminal preferences, installed fonts, Gallery modules or Winget packages.
 
 ## Local development
 
@@ -523,6 +571,10 @@ Set-Location oh-my-posh-profile
 `-LocalSource` trusts the checked-out files and bypasses GitHub Release metadata.
 It still performs syntax, JSON, manifest, version, hash, staging, backup, and
 rollback checks. Use it only for development.
+
+Keep the entire checkout for local setup. Source imports read the root
+`AzureImagesCatalog.json`; local setup and both release workflows embed it
+in the staged Azure Images module so installed copies work offline.
 
 To refresh only locally installed runtime files and their baseline:
 
@@ -549,6 +601,11 @@ automation, TLS/DNS fixes, PowerShell 5.1 compatibility, and a real theme render
 
 Run the PowerShell 7 regression scripts from `scripts/`, or use the same list in
 [`.github/workflows/validate.yml`](.github/workflows/validate.yml).
+
+CI also checks local Markdown links, headings and PowerShell examples against
+the available commands and parameters. Run [Test-Documentation.ps1](scripts/Test-Documentation.ps1)
+from PowerShell 7 for the same check. [Test-StaticAnalysis.ps1](scripts/Test-StaticAnalysis.ps1)
+runs the targeted lint rules with PSScriptAnalyzer 1.24.0.
 
 ## Releases and maintenance
 

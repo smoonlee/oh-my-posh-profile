@@ -450,7 +450,7 @@ try {
         } finally {
             & $imageModule { param($images) $script:AzureImagesCatalog.Images = $images } $savedImages
         }
-        $catalogRoot = Join-Path ([IO.Path]::GetTempPath()) ('azure-catalog-' + [guid]::NewGuid().ToString('N'))
+        $catalogRoot = Join-Path $PSScriptRoot ('azure-catalog-' + [guid]::NewGuid().ToString('N'))
         try {
             $tempModuleRoot = Join-Path $catalogRoot 'src/modules/PwshProfile.AzureImages'
             $null = New-Item -ItemType Directory -Path $tempModuleRoot -Force
@@ -458,6 +458,8 @@ try {
                 Copy-Item (Join-Path (Split-Path $manifest -Parent) $name) (Join-Path $tempModuleRoot $name)
             }
             $catalogPath = Join-Path $catalogRoot 'AzureImagesCatalog.json'
+            $sourceScript = Join-Path $tempModuleRoot 'PwshProfile.AzureImages.psm1'
+            $sourceHash = (Get-FileHash $sourceScript).Hash
             $tempComputeRoot = Join-Path $catalogRoot 'src/modules/PwshProfile.AzureCompute'
             $computeSource = Join-Path $PSScriptRoot '../src/modules/PwshProfile.AzureCompute'
             Copy-Item -LiteralPath $computeSource -Destination $tempComputeRoot -Recurse
@@ -470,7 +472,7 @@ try {
             }
             $fixture | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $catalogPath -Encoding UTF8
             $updater = Join-Path $PSScriptRoot 'Update-AzureImagesCatalog.ps1'
-            & $updater -RepositoryRoot $catalogRoot -EmbedOnly
+            & $updater -RepositoryRoot $catalogRoot -Offline
             $global:AzureDiscoveryTestState.CatalogPublishers = '[{"name":"Canonical"}]'
             $global:AzureDiscoveryTestState.CloudName = 'AzureCloud'
             $global:AzureDiscoveryTestState.ImageOffers = [ordered]@{
@@ -480,6 +482,27 @@ try {
             $callCount = $global:AzureDiscoveryTestState.Calls.Count
             & $updater -RepositoryRoot $catalogRoot -Subscription test-sub -PrepareRelease
             $updated = Get-Content $catalogPath -Raw | ConvertFrom-Json
+            Assert-Discovery ((Get-FileHash $sourceScript).Hash -eq $sourceHash) 'Refresh must not rewrite the source module.'
+            $sourceModule = Import-Module (Join-Path $tempModuleRoot 'PwshProfile.AzureImages.psd1') -Force -PassThru
+            Assert-Discovery ((& $sourceModule { $script:AzureImagesCatalog.Images.Count }) -eq 6) 'Source module must read its own repository catalogue.'
+            $exporter = Join-Path $PSScriptRoot 'Export-AzureImagesModule.ps1'
+            $stage = Join-Path $catalogRoot 'stage/modules/PwshProfile.AzureImages'
+            $null = New-Item -ItemType Directory -Path $stage -Force
+            $stagedScript = Join-Path $stage 'PwshProfile.AzureImages.psm1'
+            Assert-DiscoveryThrows { & $exporter -SourcePath $sourceScript -CatalogPath $catalogPath -Destination $sourceScript } '*separate staged file*'
+            & $exporter -SourcePath $sourceScript -CatalogPath $catalogPath -Destination $stagedScript
+            $stageHash = (Get-FileHash $stagedScript).Hash
+            & $exporter -SourcePath $sourceScript -CatalogPath $catalogPath -Destination $stagedScript
+            Assert-Discovery ((Get-FileHash $stagedScript).Hash -eq $stageHash -and (Get-FileHash $sourceScript).Hash -eq $sourceHash) 'Packaging must be deterministic and leave source unchanged.'
+            Move-Item -LiteralPath $catalogPath -Destination "$catalogPath.saved"
+            try {
+                $stagedModule = Import-Module $stagedScript -Force -PassThru
+                $snapshot = & $stagedModule { $script:AzureImagesCatalog }
+                Assert-Discovery (($snapshot | ConvertTo-Json -Depth 10 -Compress) -ceq ($updated | ConvertTo-Json -Depth 10 -Compress)) 'Staged module must contain the complete refreshed catalogue without a JSON sidecar.'
+                Assert-Discovery (@(Get-AzureVmImage -Catalog -OS All -Expanded -IncludeUnsupported).Count -eq 6) 'Staged module must support standalone offline discovery.'
+            } finally {
+                Move-Item -LiteralPath "$catalogPath.saved" -Destination $catalogPath
+            }
             Assert-Discovery ($updated.Images.Count -eq 6 -and $updated.Images.Offer -contains 'ubuntu-pro') 'Refresh must retain expanded variants in each configured region.'
             Assert-Discovery (@($updated.Images | Where-Object { $_.Architecture -ne 'amd64' -or $_.Generation -ne 'Gen2' }).Count -eq 0) 'Refresh must retain verified image metadata.'
             Assert-Discovery ($updated.Lifecycles.Count -eq 11 -and $updated.Lifecycles.Product -contains 'windows' -and $updated.Lifecycles.Product -contains 'flatcar') 'Refresh must bundle validated support lifecycle data.'
@@ -751,7 +774,7 @@ try {
             $setupAst = [System.Management.Automation.Language.Parser]::ParseFile(
                 (Join-Path $PSScriptRoot '../src/Invoke-PwshProfileSetup.ps1'), [ref]$tokens, [ref]$parseErrors)
             if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-            foreach ($functionName in @('Install-PwshProfileLocalSource', 'Test-PwshProfileScriptFile', 'Install-PwshProfileAtomicFile', 'Invoke-PwshProfileUpdateTransaction')) {
+            foreach ($functionName in @('Get-PwshProfileBundleLayout', 'Test-PwshProfileBundleFiles', 'Install-PwshProfileLocalSource', 'Test-PwshProfileScriptFile', 'Install-PwshProfileAtomicFile', 'Invoke-PwshProfileUpdateTransaction')) {
                 $definition = $setupAst.Find({
                         param($node)
                         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
@@ -786,17 +809,9 @@ try {
                     Assert-Discovery ((Get-FileHash $path -Algorithm SHA256).Hash -ieq $artifact.sha256) "Installed module hash mismatch: $key"
                 }
             }
-            $artifactMaps = @($setupAst.FindAll({
-                        param($node)
-                        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                        $node.Left.Extent.Text -eq '$artifactNames' -and $node.Right.Extent.Text -like '*azureKubernetesManifest*'
-                    }, $true))
-            Assert-Discovery ($artifactMaps.Count -eq 2) 'Expected local and published bundle asset maps.'
-            foreach ($assignment in $artifactMaps) {
-                $assetNames = & ([scriptblock]::Create($assignment.Right.Extent.Text))
-                foreach ($key in @('azureImagesManifest', 'azureImagesScript', 'azureImagesFormat', 'azureComputeManifest', 'azureComputeScript', 'azureComputeFormat')) {
-                    Assert-Discovery ($assetNames[$key] -eq $baseline.artifacts.$key.file) "Bundle asset mapping differs from installation: $key"
-                }
+            $assetNames = (Get-PwshProfileBundleLayout -Paths (Get-PwshProfileLocalStorePaths)).Names
+            foreach ($key in @('azureImagesManifest', 'azureImagesScript', 'azureImagesFormat', 'azureComputeManifest', 'azureComputeScript', 'azureComputeFormat')) {
+                Assert-Discovery ($assetNames[$key] -eq $baseline.artifacts.$key.file) "Bundle asset mapping differs from installation: $key"
             }
             'PASS: local bundle installation, module hashes and published bundle asset names.'
             $settings = Get-PwshProfile -SettingsOnly

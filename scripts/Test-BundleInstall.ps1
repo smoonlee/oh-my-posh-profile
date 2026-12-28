@@ -4,22 +4,13 @@ $parseErrors = $null
 $setupAst = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../src/Invoke-PwshProfileSetup.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($functionName in @('Invoke-PwshProfileUpdateCore', 'Install-PwshProfileLocalSource', 'Test-PwshProfileScriptFile', 'Install-PwshProfileAtomicFile', 'Compare-PwshProfileSemanticVersion', 'Protect-PwshProfileNewerModules')) {
+foreach ($functionName in @('Get-PwshProfileBundleLayout', 'Test-PwshProfileBundleFiles', 'Invoke-PwshProfileUpdateCore', 'Install-PwshProfileLocalSource', 'Test-PwshProfileScriptFile', 'Install-PwshProfileAtomicFile', 'Compare-PwshProfileSemanticVersion', 'Protect-PwshProfileNewerModules')) {
     $definition = $setupAst.Find({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
         }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-$updateDefinition = $setupAst.Find({
-        param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-PwshProfileUpdateCore'
-    }, $true)
-$artifactAssignment = $updateDefinition.Body.Find({
-        param($node)
-        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$artifactNames'
-    }, $true)
-$artifactNames = & ([scriptblock]::Create($artifactAssignment.Right.Extent.Text))
 $sourceFiles = Get-ChildItem (Join-Path $PSScriptRoot '../src') -File -Recurse
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('bundle-install-' + [guid]::NewGuid().ToString('N'))
 function Get-PwshProfileLocalStorePaths {
@@ -42,6 +33,8 @@ function Save-PwshProfileReleaseAsset {
 function Write-PwshProfileHeader { param($Title, $Subtitle) }
 function Write-PwshProfileStatus { param($Stage, $Type, $Message) $script:Messages.Add($Message) }
 try {
+    $script:StoreRoot = $testRoot
+    $artifactNames = (Get-PwshProfileBundleLayout -Paths (Get-PwshProfileLocalStorePaths)).Names
     $releaseRoot = New-Item -ItemType Directory -Path (Join-Path $testRoot 'release') -Force
     $manifest = [ordered]@{
         schemaVersion = 1
@@ -148,7 +141,7 @@ try {
             "PASS: $scenario bundle rejected without installing files."
         }
     }
-    $script:StoreRoot = Join-Path $testRoot 'local-path-resolution'
+    $script:StoreRoot = Join-Path $testRoot 'repair\PwshProfile'
     $script:Messages.Clear()
     $sourceRoot = Join-Path $PSScriptRoot '../src'
     if ((Install-PwshProfileLocalSource -SourceRoot $sourceRoot -Bootstrap) -ne $true) {
@@ -211,6 +204,85 @@ try {
         'PASS: unreadable existing profile retains the original error and leaves installed files unchanged.'
     } finally {
         Remove-Item Function:/Get-FileHash
+    }
+    $oldAppData = $env:APPDATA
+    try {
+        $env:APPDATA = Split-Path $script:StoreRoot -Parent
+        $PROFILE = @{ CurrentUserCurrentHost = $script:ProfileDestination }
+        $profileAst = [Management.Automation.Language.Parser]::ParseFile($script:ProfileDestination, [ref]$tokens, [ref]$parseErrors)
+        foreach ($name in 'global:Get-PwshProfile','global:Test-PwshProfile','global:Repair-PwshProfile') {
+            $node = $profileAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+            . ([scriptblock]::Create($node.Extent.Text))
+        }
+        $health = @(Test-PwshProfile)
+        if ($health.Count -ne $artifactNames.Count -or @($health | Where-Object Status -NE 'OK').Count) {
+            throw "Installed files do not match diagnostic checks: $($health | Where-Object Status -NE 'OK' | Out-String)"
+        }
+        $backup = New-Item -ItemType Directory -Path (Join-Path $testRoot 'recovery')
+        $theme = ($health | Where-Object Artifact -EQ theme).Path
+        $moduleScript = ($health | Where-Object Artifact -EQ dnsScript).Path
+        Copy-Item -LiteralPath $theme,$moduleScript -Destination $backup.FullName
+        Remove-Item -LiteralPath $theme
+        [IO.File]::WriteAllText($moduleScript, '# custom')
+        function Read-Host { throw 'Preview requested confirmation.' }
+        function Invoke-WebRequest { throw 'Unexpected network request.' }
+        $plan = @(Repair-PwshProfile)
+        if ($plan.Count -ne 2 -or $plan.Status -notcontains 'Missing' -or $plan.Status -notcontains 'Modified') {
+            throw 'Preview must report only missing and modified files.'
+        }
+        function Read-Host { 'no' }
+        Repair-PwshProfile -Apply -SourcePath $backup.FullName -WarningAction SilentlyContinue
+        if ((Test-Path $theme) -or [IO.File]::ReadAllText($moduleScript) -ne '# custom') { throw 'Cancellation changed files.' }
+        function Read-Host { 'REPAIR' }
+        $badSource = Join-Path $backup.FullName ([IO.Path]::GetFileName($moduleScript))
+        $validBytes = [IO.File]::ReadAllBytes($badSource)
+        [IO.File]::WriteAllText($badSource, 'wrong version')
+        $rejected = $false
+        try { Repair-PwshProfile -Apply -SourcePath $backup.FullName } catch {
+            if ($_.Exception.Message -notlike '*does not match the installed baseline*') { throw }
+            $rejected = $true
+        }
+        if (-not $rejected -or (Test-Path $theme)) { throw 'Repair applied an unverified set.' }
+        [IO.File]::WriteAllBytes($badSource, $validBytes)
+        $repaired = @(Repair-PwshProfile -Apply -SourcePath $backup.FullName)
+        $copies = @(Get-ChildItem -LiteralPath (Split-Path $moduleScript -Parent) -Filter '*.psm1.*.bak')
+        if ($repaired.Count -ne 2 -or @(Repair-PwshProfile).Count -or $copies.Count -ne 1 -or
+            [IO.File]::ReadAllText($copies[0].FullName) -ne '# custom' -or [IO.File]::ReadAllText($versionPath) -ne $previousVersion) {
+            throw 'Repair must preserve edits, restore original hashes and leave the baseline unchanged.'
+        }
+        'PASS: offline diagnostics, preview, cancellation, staging, verified repair and backup.'
+        $metadata = $previousVersion | ConvertFrom-Json
+        $metadata.tag = "v$($metadata.version)"
+        $metadata.artifacts.dnsScript | Add-Member -NotePropertyName sourceTag -NotePropertyValue 'PwshProfile.Dns-v1.2.3'
+        $metadata | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $versionPath
+        function Invoke-WebRequest {
+            [CmdletBinding()]
+            param($Uri, $OutFile, [switch] $UseBasicParsing)
+            $file = [IO.Path]::GetFileName($Uri)
+            $tag = if ($file -eq 'PwshProfile.Dns.psm1') { 'PwshProfile.Dns-v1.2.3' } else { $metadata.tag }
+            if ($Uri -ne "https://github.com/smoonlee/oh-my-posh-profile/releases/download/$tag/$file") {
+                throw "Wrong repair source: $Uri"
+            }
+            Copy-Item -LiteralPath (Join-Path $backup.FullName $file) -Destination $OutFile
+        }
+        [IO.File]::WriteAllText($theme, 'edited theme')
+        [IO.File]::WriteAllText($moduleScript, 'edited module')
+        $readLock = [IO.File]::Open($moduleScript, 'Open', 'Read', 'Read')
+        try {
+            $failed = $false
+            try { Repair-PwshProfile -Apply } catch {
+                if ($_.Exception.Message -like '*Rollback incomplete*') { throw }
+                $failed = $true
+            }
+            if (-not $failed -or [IO.File]::ReadAllText($theme) -ne 'edited theme') {
+                throw 'A failed later replacement must roll back the edited theme.'
+            }
+        } finally { $readLock.Dispose() }
+        $repaired = @(Repair-PwshProfile -Apply)
+        if ($repaired.Count -ne 2 -or @(Repair-PwshProfile).Count) { throw 'Release-based recovery failed.' }
+        'PASS: repair rollback and pinned bundle and independent module sources.'
+    } finally {
+        $env:APPDATA = $oldAppData
     }
 } finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue

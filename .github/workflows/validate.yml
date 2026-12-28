@@ -27,6 +27,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check documentation
+        run: .\scripts\Test-Documentation.ps1
+
+      - name: Run targeted PowerShell static analysis
+        run: |
+          Install-PSResource PSScriptAnalyzer -Version 1.24.0 -Repository PSGallery -TrustRepository -Scope CurrentUser -ErrorAction Stop
+          .\scripts\Test-StaticAnalysis.ps1
+
       - name: Install validation dependencies
         env:
           GH_TOKEN: ${{ github.token }}

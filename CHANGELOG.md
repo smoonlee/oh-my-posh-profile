@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-26
+
+### Added
+
+- Check installed file hashes offline with `Test-PwshProfile` and preview
+  targeted recovery with `Repair-PwshProfile`. Writes require `-Apply` and
+  explicit confirmation. Preserve independent module release tags for repair.
+- Document selective uninstall and automate documentation and static checks.
+
+### Changed
+
+- Share optional module settings, status and import metadata, and use one
+  installer layout and validation routine for local and published bundles.
+- Read Azure Images data from the root catalogue during development and
+  embed it only when packaging self-contained modules.
+
 ## [4.0.3] - 2026-12-26
 
 ### Fixed

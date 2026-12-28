@@ -2,7 +2,7 @@
 param (
     [string] $RepositoryRoot = (Split-Path -Path $PSScriptRoot -Parent),
     [string] $Subscription,
-    [switch] $EmbedOnly,
+    [Alias('EmbedOnly')] [switch] $Offline,
     [switch] $PrepareRelease,
     [switch] $AllowLargeRemoval
 )
@@ -10,10 +10,17 @@ param (
 $ErrorActionPreference = 'Stop'
 $catalogPath = Join-Path $RepositoryRoot 'AzureImagesCatalog.json'
 $moduleRoot = Join-Path $RepositoryRoot 'src/modules/PwshProfile.AzureImages'
-$scriptPath = Join-Path $moduleRoot 'PwshProfile.AzureImages.psm1'
 $manifestPath = Join-Path $moduleRoot 'PwshProfile.AzureImages.psd1'
-$changelogPath = Join-Path $moduleRoot 'CHANGELOG.md'
-$catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
+$catalogText = Get-Content -LiteralPath $catalogPath -Raw -Encoding UTF8
+$catalog = $catalogText | ConvertFrom-Json
+# Live refreshes compare against the pre-refresh snapshot. Offline edits already
+# changed that file, so use the committed snapshot when preparing a release.
+if ($Offline -and $PrepareRelease) {
+    $catalogText = git -C $RepositoryRoot show HEAD:AzureImagesCatalog.json | Out-String
+    if ($LASTEXITCODE -ne 0) { throw 'Offline release preparation requires a committed AzureImagesCatalog.json.' }
+}
+$previous = $catalogText | ConvertFrom-Json
+$previousJson = $previous | ConvertTo-Json -Depth 10 -Compress
 if ($catalog.SchemaVersion -ne 1 -or $catalog.Cloud -ne 'AzureCloud' -or
     $catalog.Locations -isnot [array] -or -not $catalog.Locations.Count -or
     $catalog.Presets -isnot [array] -or -not $catalog.Presets.Count -or
@@ -46,14 +53,7 @@ foreach ($preset in $catalog.Presets) {
     $presetKeys[$key] = $true
 }
 
-$moduleScript = [IO.File]::ReadAllText($scriptPath)
-$embeddedPattern = "(?ms)^\`$script:AzureImagesCatalog = @'\r?\n(?<json>.*?)^'@ \| ConvertFrom-Json"
-$embeddedMatches = [regex]::Matches($moduleScript, $embeddedPattern)
-if ($embeddedMatches.Count -ne 1) { throw 'Expected exactly one embedded Azure image catalogue.' }
-$previous = $embeddedMatches[0].Groups['json'].Value | ConvertFrom-Json
-$previousJson = $previous | ConvertTo-Json -Depth 10 -Compress
-
-if (-not $EmbedOnly) {
+if (-not $Offline) {
     $imageModule = Import-Module $manifestPath -Force -PassThru -Scope Local
     $activeCloud = @(& $imageModule { Invoke-AzureImagesCli -Arguments @('cloud', 'show', '--query', '[name]') })
     if ($activeCloud.Count -ne 1 -or $activeCloud[0] -ne $catalog.Cloud) {
@@ -163,14 +163,10 @@ foreach ($image in $catalog.Images) {
 
 $json = $catalog | ConvertTo-Json -Depth 10
 $changed = ($catalog | ConvertTo-Json -Depth 10 -Compress) -cne $previousJson
-$replacement = "`$script:AzureImagesCatalog = @'`n$json`n'@ | ConvertFrom-Json"
-$updatedScript = [regex]::Replace($moduleScript, $embeddedPattern, [Text.RegularExpressions.MatchEvaluator] { param($match) $replacement })
 $tokens = $null
 $parseErrors = $null
-$null = [Management.Automation.Language.Parser]::ParseInput($updatedScript, [ref]$tokens, [ref]$parseErrors)
-if ($parseErrors.Count) { throw ($parseErrors.Message -join '; ') }
 
-$writes = [ordered]@{ $catalogPath = "$json`n"; $scriptPath = $updatedScript }
+$writes = [ordered]@{ $catalogPath = "$json`n" }
 $computeRoot = Join-Path $RepositoryRoot 'src/modules/PwshProfile.AzureCompute'
 $computeScriptPath = Join-Path $computeRoot 'PwshProfile.AzureCompute.psm1'
 $computeScript = [IO.File]::ReadAllText($computeScriptPath)
@@ -208,6 +204,11 @@ foreach ($target in $releaseTargets) {
     $matches = [regex]::Matches($manifest, $versionPattern)
     if ($matches.Count -ne 1) { throw 'Expected one module version assignment.' }
     $version = [version]$matches[0].Groups['version'].Value
+    if ($Offline -and $target.Name -eq 'PwshProfile.AzureImages') {
+        $committed = git -C $RepositoryRoot show HEAD:src/modules/PwshProfile.AzureImages/PwshProfile.AzureImages.psd1 | Out-String
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read the committed AzureImages manifest.' }
+        if ($version -gt [version][regex]::Match($committed, $versionPattern).Groups['version'].Value) { continue }
+    }
     $nextVersion = '{0}.{1}.{2}' -f $version.Major, $version.Minor, ($version.Build + 1)
     if ($changelog -match "(?m)^## \[$([regex]::Escape($nextVersion))\]") { throw "Changelog already contains $nextVersion." }
     $heading = [regex]::Match($changelog, '(?m)^## \[')
